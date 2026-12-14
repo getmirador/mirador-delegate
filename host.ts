@@ -159,7 +159,7 @@ const host: CanvasHost = {
             type: "string",
             enum: [...DELEGATE_ROLES],
             description:
-              'Which configured role to use: "scout" (cheap, fast exploration and summaries), "advisor" (deep second opinion on hard bugs or trade-offs), or "reviewer" (fresh-eyes review of diffs or plans). Leave out for general ad-hoc delegation.',
+              'Which configured role to use: "scout" (cheap, fast exploration and summaries), "advisor" (deep second opinion on hard bugs or trade-offs), or "reviewer" (fresh-eyes review of diffs or plans). Leave out for any other task, such as an editing task on a profile you name; without a profile it runs on Scout\'s.',
           },
           title: {
             type: "string",
