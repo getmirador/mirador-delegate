@@ -1,6 +1,6 @@
 # Delegate
 
-A [Mirador](https://github.com/sodre90/mirador) plugin that lets an agent hand self-contained tasks to new conversations on specialized Mirador profiles and models — including a cheaper model on the same profile or another agent altogether.
+A [Mirador](https://github.com/getmirador/mirador) plugin that lets an agent hand self-contained tasks to new conversations on specialized Mirador profiles and models — including a cheaper model on the same profile or another agent altogether.
 
 ## Roles
 
