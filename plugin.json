@@ -2,11 +2,11 @@
   "name": "delegate",
   "title": "Delegate",
   "icon": "icon.svg",
-  "version": "0.5.0",
-  "api": 31,
+  "version": "0.6.0",
+  "api": 37,
   "tellsCaller": true,
-  "tagline": "Delegate scouting, advice and code review to specialized profiles and models.",
-  "description": "Hand tasks to specialized profiles and models: a fast Scout for reading and search, an Advisor for second opinions on hard bugs and design choices, and a Reviewer for fresh-eyes diff reviews — plus ad-hoc delegation to any profile.",
+  "tagline": "Delegate scouting, implementation, code review and advice to specialized profiles and models.",
+  "description": "Hand tasks to specialized profiles and models: a fast Scout for reading and search, an Implementer for worked-out code changes, a Reviewer for fresh-eyes diff reviews, and an Advisor for second opinions on hard bugs and design choices — plus ad-hoc delegation to any profile. Set Delegation to Lead and delegate and the agent plans the work and hands it out.",
   "canvas": { "host": "host.ts", "view": "view.js" },
   "profileSettingGroups": [
     {
@@ -16,27 +16,79 @@
       "hint": "Fast model for reading, search and summaries."
     },
     {
-      "id": "advisor",
-      "label": "Advisor",
+      "id": "implementer",
+      "label": "Implementer",
       "layout": "inline",
-      "hint": "Second opinion on hard bugs and design choices."
+      "hint": "Makes worked-out code changes in the same folder."
     },
     {
       "id": "reviewer",
       "label": "Reviewer",
       "layout": "inline",
       "hint": "Fresh review of diffs and plans before finishing."
+    },
+    {
+      "id": "advisor",
+      "label": "Advisor",
+      "layout": "inline",
+      "hint": "Second opinion on hard bugs and design choices."
     }
   ],
   "profileSettings": [
     { "id": "scout-profile", "legacyId": "delegate-to", "group": "scout", "label": "Profile", "choices": "all-profiles", "default": "" },
     { "id": "scout-model", "legacyId": "delegate-model", "group": "scout", "label": "Model", "choices": { "modelsOf": "scout-profile" }, "default": "" },
     { "id": "scout-effort", "group": "scout", "label": "Effort", "choices": { "effortsOf": "scout-profile", "modelOf": "scout-model" }, "default": "" },
+    {
+      "id": "scout-lead",
+      "group": "scout",
+      "label": "With Lead",
+      "choices": [
+        { "value": "beyond-3-files", "label": "Searches beyond 3 files" },
+        { "value": "beyond-1-file", "label": "Any lookup beyond 1 file" },
+        { "value": "broad-only", "label": "Only broad searches" }
+      ],
+      "default": "beyond-3-files"
+    },
+    { "id": "implementer-profile", "group": "implementer", "label": "Profile", "choices": "all-profiles", "default": "" },
+    { "id": "implementer-model", "group": "implementer", "label": "Model", "choices": { "modelsOf": "implementer-profile" }, "default": "" },
+    { "id": "implementer-effort", "group": "implementer", "label": "Effort", "choices": { "effortsOf": "implementer-profile", "modelOf": "implementer-model" }, "default": "" },
+    {
+      "id": "implementer-lead",
+      "group": "implementer",
+      "label": "With Lead",
+      "choices": [
+        { "value": "two-files", "label": "Changes to 2+ files" },
+        { "value": "beyond-5-lines", "label": "Changes beyond 5 lines" },
+        { "value": "big", "label": "Big changes: 4+ files or tests" }
+      ],
+      "default": "two-files"
+    },
+    { "id": "reviewer-profile", "group": "reviewer", "label": "Profile", "choices": "all-profiles", "default": "" },
+    { "id": "reviewer-model", "group": "reviewer", "label": "Model", "choices": { "modelsOf": "reviewer-profile" }, "default": "" },
+    { "id": "reviewer-effort", "group": "reviewer", "label": "Effort", "choices": { "effortsOf": "reviewer-profile", "modelOf": "reviewer-model" }, "default": "" },
+    {
+      "id": "reviewer-lead",
+      "group": "reviewer",
+      "label": "With Lead",
+      "choices": [
+        { "value": "every-commit", "label": "Every commit" },
+        { "value": "beyond-20-lines", "label": "Commits beyond 20 lines" },
+        { "value": "work-done", "label": "When the work is done" }
+      ],
+      "default": "every-commit"
+    },
     { "id": "advisor-profile", "group": "advisor", "label": "Profile", "choices": "all-profiles", "default": "" },
     { "id": "advisor-model", "group": "advisor", "label": "Model", "choices": { "modelsOf": "advisor-profile" }, "default": "" },
     { "id": "advisor-effort", "group": "advisor", "label": "Effort", "choices": { "effortsOf": "advisor-profile", "modelOf": "advisor-model" }, "default": "" },
-    { "id": "reviewer-profile", "group": "reviewer", "label": "Profile", "choices": "all-profiles", "default": "" },
-    { "id": "reviewer-model", "group": "reviewer", "label": "Model", "choices": { "modelsOf": "reviewer-profile" }, "default": "" },
-    { "id": "reviewer-effort", "group": "reviewer", "label": "Effort", "choices": { "effortsOf": "reviewer-profile", "modelOf": "reviewer-model" }, "default": "" }
+    {
+      "id": "delegation",
+      "label": "Delegation",
+      "hint": "When it helps: the agent hands work to the roles when it's worth it. Lead and delegate: the agent plans and checks, and hands each role the share its With Lead choice sets, with a reminder each message.",
+      "choices": [
+        { "value": "when-it-helps", "label": "When it helps" },
+        { "value": "lead", "label": "Lead and delegate" }
+      ],
+      "default": "when-it-helps"
+    }
   ]
 }

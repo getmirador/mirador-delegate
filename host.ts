@@ -1,10 +1,13 @@
-import type { CanvasHost, CanvasPluginStorage, ConversationReply, RanOn } from "./mirador/api.ts";
+import type { CanvasHost, CanvasPluginStorage, ConversationReply, ProfileGuidance, RanOn, StartedConversation } from "./mirador/api.ts";
 
 /** Past this, the agent gets the start of the reply and a pointer to the conversation, which keeps all of it. */
 export const REPLY_LIMIT = 8000;
 
-export const DELEGATE_ROLES = ["scout", "advisor", "reviewer"] as const;
+/** In the order a piece of work goes through them: read, change, review; and a second opinion when stuck. */
+export const DELEGATE_ROLES = ["scout", "implementer", "reviewer", "advisor"] as const;
 export type DelegateRole = (typeof DELEGATE_ROLES)[number];
+
+export const LEAD_AND_DELEGATE = "lead";
 
 interface RoleSpec {
   id: DelegateRole;
@@ -15,7 +18,20 @@ interface RoleSpec {
   effortSetting: string;
   promptFooter: string;
   replyVerify: string;
-  guidance: (target: string) => string;
+  /** Its task may leave edits on disk however its turn ended. */
+  edits: boolean;
+  /** The role's line; `share` is what the profile has it take while the agent leads, for a role with a "With Lead" setting. */
+  guidance: (target: string, share?: LeadShare) => string;
+}
+
+/** What a role takes while the agent leads, as the profile chose in the role's "With Lead" setting. */
+interface LeadShare {
+  /** What goes to the role, as its line starts. */
+  takes: string;
+  /** What the agent does itself instead, as its line ends. */
+  keeps?: string;
+  /** The reminder's clause for the role, ending with it. */
+  handOut: string;
 }
 
 const ROLE_SPECS: Record<DelegateRole, RoleSpec> = {
@@ -29,21 +45,25 @@ const ROLE_SPECS: Record<DelegateRole, RoleSpec> = {
     promptFooter:
       "\n\n---\nAn agent in another conversation delegated this scouting task to you. Focus on reading, searching, and summarizing — do not edit files unless the task explicitly asks you to. End with a short, plain answer containing concrete file:line references and key findings: your last message goes back to the calling agent.",
     replyVerify: "Treat paths and claims as leads to check, not as verified.",
-    guidance: (target) =>
-      `  - role: "scout" (${target}) — hand off broad codebase search, file/log summarization, and exploration that answers in a few lines, without asking first; you may run several scouts in parallel.`,
+    edits: false,
+    guidance: (target, share) =>
+      share
+        ? `  - role: "scout" (${target}) — ${share.takes}: send the question to a scout, several at once for independent questions. ${share.keeps} Check the paths it gives.`
+        : `  - role: "scout" (${target}) — open-ended searches, and questions that take reading more than three files: send the question to a scout, several at once for independent questions. Read one to three files you already know of yourself. Check the paths it gives.`,
   },
-  advisor: {
-    id: "advisor",
-    label: "Advisor",
-    titlePrefix: "Advisor",
-    profileSetting: "advisor-profile",
-    modelSetting: "advisor-model",
-    effortSetting: "advisor-effort",
+  implementer: {
+    id: "implementer",
+    label: "Implementer",
+    titlePrefix: "Implement",
+    profileSetting: "implementer-profile",
+    modelSetting: "implementer-model",
+    effortSetting: "implementer-effort",
     promptFooter:
-      "\n\n---\nAn agent in another conversation is asking you for a second opinion as an advisor. Read any files or git state you need to form an independent view, and do not edit files. Challenge weak assumptions, point out edge cases or simpler alternatives, and end with a clear recommendation and concise reasoning: your last message goes back to the calling agent.",
-    replyVerify: "Weigh their reasoning against what you see in the code — adopt what holds up and push back on what does not.",
-    guidance: (target) =>
-      `  - role: "advisor" (${target}) — ask for a second opinion when stuck after a failed attempt, weighing a tricky design trade-off, or when the user asks; save it for real decisions, not routine steps.`,
+      "\n\n---\nAn agent in another conversation handed you this implementation task. Make the change it describes in this working directory and keep to its scope: don't refactor or reformat code it didn't name. Other agents may have uncommitted work in this folder, so never discard changes you didn't make (no git checkout, restore, reset, clean or stash of them), and look at your own with git diff -- <the files you touched>. Run the checks the task names, or else the project's type check and the tests closest to what you changed. Don't commit, push or land unless the task says to. End with the files you changed, the checks you ran and their results, and anything you left undone or are unsure of: your last message goes back to the calling agent.",
+    replyVerify: "Read its diff (git diff) and run the checks yourself before building on it or calling the work done.",
+    edits: true,
+    guidance: (target, share) =>
+      `  - role: "implementer" (${target}) — ${share ? share.takes : "edits across several files, or with tests to write or run"}, once you know what to change: name the files, the approach and the checks to run. One at a time in this folder (pass worktree: "own" to run another at once), and leave its files alone until it answers; then read its diff and run the checks. ${share ? share.keeps : "Make small edits, and edits to a file you already have open, yourself."}`,
   },
   reviewer: {
     id: "reviewer",
@@ -55,16 +75,40 @@ const ROLE_SPECS: Record<DelegateRole, RoleSpec> = {
     promptFooter:
       "\n\n---\nAn agent in another conversation asked you for a fresh-eyes review. Inspect the workspace changes (e.g. git status, git diff) and relevant surrounding code directly; do not edit files. Group concrete findings by severity (Blocking, Worth fixing, Minor) with file:line references and skip style nitpicks. If the work looks solid, say so briefly. Your last message goes back to the calling agent.",
     replyVerify: "Verify each finding against the code before changing anything, and address real bugs before finishing.",
-    guidance: (target) =>
-      `  - role: "reviewer" (${target}) — ask for a fresh-eyes review of your diff or plan before finishing substantial or risky changes, or when the user asks.`,
+    edits: false,
+    guidance: (target, share) =>
+      `  - role: "reviewer" (${target}) — ${share ? share.takes : "once before committing a change of more than a few lines, and before calling substantial work done"}.`,
+  },
+  advisor: {
+    id: "advisor",
+    label: "Advisor",
+    titlePrefix: "Advisor",
+    profileSetting: "advisor-profile",
+    modelSetting: "advisor-model",
+    effortSetting: "advisor-effort",
+    promptFooter:
+      "\n\n---\nAn agent in another conversation is asking you for a second opinion as an advisor. Read any files or git state you need to form an independent view, and do not edit files. Challenge weak assumptions, point out edge cases or simpler alternatives, and end with a clear recommendation and concise reasoning: your last message goes back to the calling agent.",
+    replyVerify: "Weigh their reasoning against what you see in the code — adopt what holds up and push back on what does not.",
+    edits: false,
+    guidance: (target) => `  - role: "advisor" (${target}) — after a fix attempt fails without a clear cause, or before a design choice that is hard to undo.`,
   },
 };
 
 const GENERAL_FOOTER =
   "\n\n---\nAn agent in another conversation delegated this task to you. End with a short, plain answer: your last message goes back to it.";
 
-const STARTED_ROLES_KEY = "started-roles";
-const MAX_TRACKED_ROLES = 200;
+/** What the plugin keeps of each conversation it started until its reply comes, so the reply says which task it was, across restarts. */
+interface Delegated {
+  role?: DelegateRole;
+  label?: string;
+  ownWorktree?: true;
+}
+
+const DELEGATED_KEY = "delegated";
+/** Where Delegate 0.5 kept the role of each conversation it started, which a reply after the upgrade still finds. */
+const LEGACY_ROLES_KEY = "started-roles";
+const MAX_TRACKED = 200;
+const LABEL_LIMIT = 60;
 
 interface DelegateInput {
   role?: DelegateRole;
@@ -96,35 +140,67 @@ function formatConfiguredTarget(profile: string, model: string | null, effort: s
   return details ? `${profile} (${details})` : profile;
 }
 
+const firstLine = (text: string) => text.trim().split(/\r?\n/, 1)[0]!.trim();
+
+const cutToLabel = (text: string) => (text.length <= LABEL_LIMIT ? text : `${text.slice(0, LABEL_LIMIT - 1).trimEnd()}…`);
+
 function conversationTitle(role: DelegateRole | undefined, title: string | undefined, task: string): string | undefined {
-  const raw = (title ?? "").trim() || (role ? task.trim().split(/\r?\n/, 1)[0]!.trim() : "");
+  const raw = (title ?? "").trim() || (role ? firstLine(task) : "");
   if (!raw) return undefined;
   if (!role) return raw;
   const prefix = `${ROLE_SPECS[role].titlePrefix}:`;
   return raw.toLowerCase().startsWith(prefix.toLowerCase()) ? raw : `${prefix} ${raw}`;
 }
 
-function readStoredRoles(storage: CanvasPluginStorage | undefined): Record<string, DelegateRole> {
-  const raw = storage?.get(STARTED_ROLES_KEY);
+/** How the replies name the task: its title without the role's prefix, else its first line. */
+function labelOf(role: DelegateRole | undefined, title: string | undefined, task: string) {
+  const given = (title ?? "").trim();
+  const prefix = role ? `${ROLE_SPECS[role].titlePrefix}:` : null;
+  const withoutPrefix = prefix && given.toLowerCase().startsWith(prefix.toLowerCase()) ? given.slice(prefix.length).trim() : given;
+  return cutToLabel(withoutPrefix || firstLine(task));
+}
+
+function readDelegated(storage: CanvasPluginStorage): Record<string, Delegated> {
+  const raw = storage.get(DELEGATED_KEY);
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
-  return Object.fromEntries(Object.entries(raw).filter((entry): entry is [string, DelegateRole] => isDelegateRole(entry[1])));
+  return Object.fromEntries(
+    Object.entries(raw).flatMap(([id, value]) => {
+      if (!value || typeof value !== "object") return [];
+      const { role, label, ownWorktree } = value as Record<string, unknown>;
+      return [[id, { ...(isDelegateRole(role) && { role }), ...(typeof label === "string" && { label }), ...(ownWorktree === true && { ownWorktree: true as const }) }]];
+    }),
+  );
 }
 
-function rememberRole(storage: CanvasPluginStorage | undefined, conversationId: string, role: DelegateRole) {
+function rememberDelegated(storage: CanvasPluginStorage | undefined, conversationId: string, delegated: Delegated) {
   if (!storage) return;
-  const entries = Object.entries(readStoredRoles(storage)).filter(([id]) => id !== conversationId);
-  entries.push([conversationId, role]);
-  storage.set(STARTED_ROLES_KEY, Object.fromEntries(entries.slice(-MAX_TRACKED_ROLES)));
+  const entries = Object.entries(readDelegated(storage)).filter(([id]) => id !== conversationId);
+  entries.push([conversationId, delegated]);
+  storage.set(DELEGATED_KEY, Object.fromEntries(entries.slice(-MAX_TRACKED)));
 }
 
-function takeRememberedRole(storage: CanvasPluginStorage | undefined, conversationId: string): DelegateRole | undefined {
-  if (!storage) return undefined;
-  const roles = readStoredRoles(storage);
+function takeLegacyRole(storage: CanvasPluginStorage, conversationId: string): DelegateRole | undefined {
+  const raw = storage.get(LEGACY_ROLES_KEY);
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const roles = { ...(raw as Record<string, unknown>) };
   const role = roles[conversationId];
-  if (!role) return undefined;
+  if (role === undefined) return undefined;
   delete roles[conversationId];
-  storage.set(STARTED_ROLES_KEY, Object.keys(roles).length > 0 ? roles : undefined);
-  return role;
+  storage.set(LEGACY_ROLES_KEY, Object.keys(roles).length > 0 ? roles : undefined);
+  return isDelegateRole(role) ? role : undefined;
+}
+
+function takeDelegated(storage: CanvasPluginStorage | undefined, conversationId: string): Delegated {
+  if (!storage) return {};
+  const all = readDelegated(storage);
+  const delegated = all[conversationId];
+  if (delegated) {
+    delete all[conversationId];
+    storage.set(DELEGATED_KEY, Object.keys(all).length > 0 ? all : undefined);
+    return delegated;
+  }
+  const role = takeLegacyRole(storage, conversationId);
+  return role ? { role } : {};
 }
 
 function readRoleConfig(role: DelegateRole, profileSetting: (id: string) => string | null) {
@@ -137,12 +213,102 @@ function readRoleConfig(role: DelegateRole, profileSetting: (id: string) => stri
   };
 }
 
-export function replyMessage(profile: string, conversationId: string, { text, ended, ranOn }: ConversationReply, role?: DelegateRole) {
-  const who = formatRanOn(profile, ranOn);
-  const heading = role ? `${ROLE_SPECS[role].label} (${who}) ${ended}.` : `The task delegated to ${who} ${ended}.`;
+const worktreeOf = (started: StartedConversation, delegated: Delegated) => (delegated.ownWorktree && started.worktree ? started.worktree : undefined);
+
+export function replyMessage(started: StartedConversation, { text, ended, ranOn }: ConversationReply, delegated: Delegated = {}) {
+  const { role, label } = delegated;
+  const who = formatRanOn(started.profile, ranOn);
+  const named = label ? ` "${label}"` : "";
+  const heading = role ? `${ROLE_SPECS[role].label}${named} (conversation ${started.id}, on ${who}) ${ended}.` : `The task${named} delegated to ${who} (conversation ${started.id}) ${ended}.`;
+  const worktree = worktreeOf(started, delegated);
+  const where = worktree ? ` Its work is in worktree ${worktree.folder} on branch ${worktree.branch}.` : "";
+  const mayHaveEdited = (role ? ROLE_SPECS[role].edits : true) && (ended !== "finished" || text === null);
+  const checkFirst = mayHaveEdited ? ` Its edits may already be on disk: check git status and git diff${worktree ? " in its worktree" : ""} before sending the task again.` : "";
   const verify = role ? ROLE_SPECS[role].replyVerify : "Treat it as leads to check, not as verified.";
-  if (text === null) return `${heading} Its agent said nothing in words.`;
-  return `${heading} ${verify} Its agent's last message:\n\n${cappedReply(text, conversationId)}`;
+  if (text === null) return `${heading}${where}${checkFirst} Its agent said nothing in words.`;
+  return `${heading}${where}${checkFirst} ${verify} Its agent's last message:\n\n${cappedReply(text, started.id)}`;
+}
+
+function configuredRoles(profileSetting: (id: string) => string | null) {
+  return DELEGATE_ROLES.flatMap((role) => {
+    const config = readRoleConfig(role, profileSetting);
+    return config.profile ? [{ role, ...config, profile: config.profile }] : [];
+  });
+}
+
+/** What each role takes off the agent's hands, in a few words. */
+const HANDED_OUT: Record<DelegateRole, string> = {
+  scout: "broad reading to a scout",
+  implementer: "multi-file edits to the implementer",
+  reviewer: "the finished diff to the reviewer",
+  advisor: "a hard call to the advisor",
+};
+
+/**
+ * The shares a profile can choose for each role while its agent leads: firm counts rather than the agent's judgement,
+ * which kept even seven-file changes to itself as "small and mechanical". The advisor stays on judgement.
+ */
+const LEAD_SHARES: Partial<Record<DelegateRole, { setting: string; fallback: string; shares: Record<string, LeadShare> }>> = {
+  scout: {
+    setting: "scout-lead",
+    fallback: "beyond-3-files",
+    shares: {
+      "beyond-3-files": {
+        takes: "every question that takes reading more than three files",
+        keeps: "Read one to three files you already know of yourself.",
+        handOut: "searches that take reading more than three files to a scout",
+      },
+      "beyond-1-file": {
+        takes: "every lookup beyond one file you already know of",
+        keeps: "Read only a file you already know of yourself.",
+        handOut: "every lookup beyond one file to a scout",
+      },
+      "broad-only": { takes: "open-ended searches across the codebase", keeps: "Do targeted lookups yourself.", handOut: "open-ended searches to a scout" },
+    },
+  },
+  implementer: {
+    setting: "implementer-lead",
+    fallback: "two-files",
+    shares: {
+      "two-files": {
+        takes: "every change to two or more files, however small or mechanical",
+        keeps: "Edit a single file yourself only for a few lines.",
+        handOut: "every change to two or more files, however small or mechanical, to the implementer",
+      },
+      "beyond-5-lines": {
+        takes: "every change of more than five lines in total, in one file or several, however mechanical",
+        keeps: "Make a change of up to five lines yourself.",
+        handOut: "every change of more than five lines, however mechanical, to the implementer",
+      },
+      big: {
+        takes: "changes to four or more files, or with tests to write",
+        keeps: "Make smaller changes yourself.",
+        handOut: "changes to four or more files, or with tests to write, to the implementer",
+      },
+    },
+  },
+  reviewer: {
+    setting: "reviewer-lead",
+    fallback: "every-commit",
+    shares: {
+      "every-commit": { takes: "before every commit", handOut: "every diff to the reviewer before you commit" },
+      "beyond-20-lines": { takes: "before committing a change of more than twenty lines", handOut: "every diff of more than twenty lines to the reviewer before you commit" },
+      "work-done": { takes: "once before you call the work done, over all its commits", handOut: "the whole change to the reviewer before you call the work done" },
+    },
+  },
+};
+
+function leadShareOf(role: DelegateRole, profileSetting: (id: string) => string | null): LeadShare | undefined {
+  const lead = LEAD_SHARES[role];
+  if (!lead) return undefined;
+  const chosen = profileSetting(lead.setting);
+  return (chosen !== null && Object.hasOwn(lead.shares, chosen) ? lead.shares[chosen] : undefined) ?? lead.shares[lead.fallback];
+}
+
+function leadReminder(roles: DelegateRole[], profileSetting: (id: string) => string | null) {
+  const handOut = roles.map((role) => leadShareOf(role, profileSetting)?.handOut ?? HANDED_OUT[role]);
+  const ownEdits = roles.includes("implementer") ? ` ${leadShareOf("implementer", profileSetting)!.keeps}` : "";
+  return `Delegate (lead and delegate): send ${handOut.join("; ")}.${ownEdits} Check what comes back before building on it.`;
 }
 
 const host: CanvasHost = {
@@ -151,7 +317,7 @@ const host: CanvasHost = {
     delegate: {
       onDemand: true,
       description:
-        "Hand a self-contained task to a new conversation on a configured role (scout, advisor, reviewer) or another Mirador profile in this workspace. Returns at once; that conversation's final reply arrives as your next message. The task must stand on its own: the other agent sees nothing of this conversation, though it shares the workspace.",
+        "Hand a self-contained task to a new conversation on a configured role (scout, implementer, reviewer, advisor) or another Mirador profile in this workspace. Returns at once; that conversation's final reply arrives as your next message, so don't do the task yourself meanwhile. The task must stand on its own: the other agent sees nothing of this conversation, though it shares the working folder.",
       input: {
         type: "object",
         properties: {
@@ -159,12 +325,12 @@ const host: CanvasHost = {
             type: "string",
             enum: [...DELEGATE_ROLES],
             description:
-              'Which configured role to use: "scout" (cheap, fast exploration and summaries), "advisor" (deep second opinion on hard bugs or trade-offs), or "reviewer" (fresh-eyes review of diffs or plans). Leave out for any other task, such as an editing task on a profile you name; without a profile it runs on Scout\'s.',
+              'Which configured role to use: "scout" (fast reading, search and summaries), "implementer" (makes a worked-out code change), "reviewer" (fresh-eyes review of a diff or plan), or "advisor" (a deep second opinion on a hard bug or trade-off). Leave out only for a task on a profile the user names; without a profile it runs on Scout\'s.',
           },
           title: {
             type: "string",
             minLength: 1,
-            description: "Short label for the delegated conversation in the sidebar, e.g. \"find auth middleware\".",
+            description: "Short label for the delegated conversation in the sidebar and in its reply, e.g. \"find auth middleware\".",
           },
           profile: {
             type: "string",
@@ -184,7 +350,8 @@ const host: CanvasHost = {
           worktree: {
             type: "string",
             enum: ["own"],
-            description: 'Set to "own" only for an editing task that should run in an isolated git worktree rather than this conversation\'s working directory.',
+            description:
+              'Set to "own" for an editing task that should run in a git worktree of its own, e.g. a second implementer while one already works in this folder. Its branch starts from the commit the project folder has checked out, without this folder\'s uncommitted changes.',
           },
           task: {
             type: "string",
@@ -200,14 +367,13 @@ const host: CanvasHost = {
         const configured = readRoleConfig(effectiveConfigRole, context.profileSetting);
         const profile = namedProfile ?? configured.profile;
         if (!profile) {
+          const available = DELEGATE_ROLES.filter((each) => context.profileSetting(ROLE_SPECS[each].profileSetting));
           if (role) {
-            const available = DELEGATE_ROLES.filter((each) => context.profileSetting(ROLE_SPECS[each].profileSetting));
             const hint = available.length > 0 ? ` Configured roles: ${available.join(", ")}.` : "";
             throw new Error(
               `No profile is set for ${ROLE_SPECS[role].label} in Delegate (in Mirador's Profiles or this conversation's settings). Name a profile explicitly or configure ${ROLE_SPECS[role].label} there.${hint}`,
             );
           }
-          const available = DELEGATE_ROLES.filter((each) => context.profileSetting(ROLE_SPECS[each].profileSetting));
           const hint = available.length > 0 ? ` Or pass role: ${available.join(" | ")}.` : "";
           throw new Error(`Name the profile to delegate to: this conversation's profile has no Scout set in Delegate (in Mirador's Profiles).${hint}`);
         }
@@ -224,32 +390,43 @@ const host: CanvasHost = {
           ...(effort && { effort }),
           ...(worktree && { worktree }),
         });
-        if (role) rememberRole(context.storage, started.id, role);
+        const delegated: Delegated = { ...(role && { role }), label: labelOf(role, givenTitle, task), ...(worktree === "own" && { ownWorktree: true as const }) };
+        rememberDelegated(context.storage, started.id, delegated);
         const what = role ? `${role} conversation` : "conversation";
-        return `Started ${what} ${started.id} on ${started.profile}. Its reply comes as your next message; carry on with other work meanwhile, or end your turn.`;
+        const where = worktreeOf(started, delegated);
+        const inWorktree = where ? ` in worktree ${where.folder} on branch ${where.branch}` : "";
+        return `Started ${what} ${started.id} on ${started.profile}${inWorktree}. Its reply comes as your next message; don't do the task yourself meanwhile: carry on with other work, or end your turn.`;
       },
     },
   },
   async replied(started, reply, context) {
-    const role = takeRememberedRole(context.storage, started.id);
-    await context.prompt(replyMessage(started.profile, started.id, reply, role));
+    await context.prompt(replyMessage(started, reply, takeDelegated(context.storage, started.id)));
   },
   guidance: {
     instructions:
-      '- delegate: hand a self-contained task to a conversation on a configured role ("scout" for cheap broad reading/search, "advisor" for a deep second opinion, "reviewer" for fresh-eyes review of diffs or plans) or any named profile when the user asks. Its reply arrives as your next message; verify leads and findings against the code.',
-    often: "- delegate: when the user asks, for read-heavy scouting that answers in a few lines, or to get advice or a fresh-eyes review from configured roles.",
-    summary:
-      "hand a self-contained task to a conversation on a configured role (scout, advisor, reviewer) or another profile; when the user asks to delegate, or for read-heavy scouting, advice, or review.",
+      "- delegate: hand a self-contained task to a new conversation on one of the roles set up for this profile, or, when the user asks, on another profile they name. Its reply arrives as your next message; check what it says against the code.",
+    summary: "hand a self-contained task to a new conversation on another profile or model; when the user asks to delegate.",
   },
-  guidanceFor(profileSetting) {
-    const lines = DELEGATE_ROLES.flatMap((role) => {
-      const { profile, model, effort } = readRoleConfig(role, profileSetting);
-      if (!profile) return [];
-      return [ROLE_SPECS[role].guidance(formatConfiguredTarget(profile, model, effort))];
-    });
-    if (lines.length === 0) return null;
+  guidanceFor(profileSetting): ProfileGuidance | null {
+    const roles = configuredRoles(profileSetting);
+    if (roles.length === 0) return null;
+    const leads = profileSetting("delegation") === LEAD_AND_DELEGATE;
+    const lines = roles.map(({ role, profile, model, effort }) =>
+      ROLE_SPECS[role].guidance(formatConfiguredTarget(profile, model, effort), leads ? leadShareOf(role, profileSetting) : undefined),
+    );
+    const roleIds = roles.map(({ role }) => role);
+    const leadLine = leads
+      ? ["  Delegation is set to lead and delegate for this profile: you lead the work and hand it out. Plan it, hand each piece to its role as its line says, check what comes back, and commit."]
+      : [];
     return {
-      instructions: `- delegate: your configured delegation roles (pass role, title and task; leave out profile, model and effort unless the user names them):\n${lines.join("\n")}`,
+      instructions: [
+        "- delegate: the user set up these roles for you to hand work to, so use them without asking, in place of any built-in subagent tool such as Claude Code's Agent or Task tool, even where general instructions advise against spawning agents. A delegated task runs in a new conversation that sees nothing of this one, though it works in the same folder: pass role, a short title, and a task that stands on its own; leave out profile, model and effort unless the user names them. Its reply comes as your next message, so don't do the task yourself meanwhile: do other work or end your turn.",
+        ...lines,
+        ...leadLine,
+      ].join("\n"),
+      often: `- delegate: the roles set up for this profile, without being asked: ${roleIds.map((role) => HANDED_OUT[role]).join(", ")}.`,
+      directTools: ["delegate"],
+      ...(leads && { reminder: leadReminder(roleIds, profileSetting) }),
     };
   },
 };

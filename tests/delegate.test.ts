@@ -1,6 +1,6 @@
-import { expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import host, { REPLY_LIMIT, replyMessage, type DelegateRole } from "../host.ts";
-import type { CanvasActionContext, CanvasPluginStorage, CanvasToolContext } from "../mirador/api.ts";
+import type { CanvasActionContext, CanvasPluginStorage, CanvasToolContext, StartedConversation } from "../mirador/api.ts";
 
 const delegate = host.tools.delegate!;
 
@@ -15,16 +15,22 @@ function memoryStorage(): CanvasPluginStorage {
   };
 }
 
-test("the delegate tool loads on demand, and guidance covers roles and ad-hoc delegation", () => {
+const settingsOf =
+  (settings: Record<string, string>) =>
+  (id: string): string | null =>
+    settings[id] ?? null;
+
+test("the delegate tool loads on demand, and the guidance every profile gets stays neutral about roles", () => {
   expect(delegate.onDemand).toBe(true);
   expect(host.guidance?.instructions).toStartWith("- delegate: ");
-  expect(host.guidance?.often).toStartWith("- delegate: ");
-  expect(host.guidance?.summary).toContain("scout, advisor, reviewer");
+  expect(host.guidance?.instructions).toContain("roles set up for this profile");
+  expect(host.guidance?.often).toBeUndefined();
   expect(host.guidance?.summary).toContain("when the user asks to delegate");
+  for (const role of ["scout", "implementer", "reviewer", "advisor"]) expect(host.guidance?.summary).not.toContain(role);
 });
 
 /** Conversation `conversationId`'s context, starting conversations c2, c3… on the profile as Mirador names it. */
-function contexts(settings: Record<string, string | null> = {}, storage = memoryStorage()) {
+function contexts(settings: Record<string, string | null> = {}, storage = memoryStorage(), callerWorktree?: { folder: string; branch: string }) {
   const started: { profile: string; prompt: string; title?: string; model?: string; effort?: string; worktree?: "own" | { from: string } }[] = [];
   const prompts: { conversationId: string; text: string; afterTurn?: boolean }[] = [];
   const contextOf = (conversationId: string) =>
@@ -33,23 +39,27 @@ function contexts(settings: Record<string, string | null> = {}, storage = memory
       storage,
       profileSetting: (id: string) => settings[id] ?? null,
       prompt: async (text: string, options?: { afterTurn?: boolean }) => void prompts.push({ conversationId, text, ...options }),
-      startConversation: async (start: (typeof started)[number]) => {
+      startConversation: async (start: (typeof started)[number]): Promise<StartedConversation> => {
         if (start.profile === "nope") throw new Error("There is no profile named nope; the profiles are Pi Radiance.");
         started.push(start);
+        const id = `c${started.length + 1}`;
         const profile = start.profile.trim().toLowerCase() === "pi radiance" ? "Pi Radiance" : start.profile.trim();
-        return { id: `c${started.length + 1}`, profile };
+        const worktree = start.worktree === "own" ? { folder: `/worktrees/${id}`, branch: `mirador/${id}` } : callerWorktree;
+        return { id, profile, ...(worktree && { worktree }) };
       },
     }) as unknown as CanvasToolContext & CanvasActionContext;
   return { contextOf, started, prompts, storage };
 }
 
-test("ad-hoc delegation starts a conversation on the named profile and passes its reply back into the caller's turn", async () => {
-  const { contextOf, started, prompts } = contexts();
-  const answer = await delegate.run({ profile: "pi radiance", task: "Summarise build.log" }, contextOf("c1"));
+test("ad-hoc delegation starts a conversation on the named profile and passes its reply back, named by the task's first line", async () => {
+  const { contextOf, started, prompts, storage } = contexts();
+  const answer = await delegate.run({ profile: "pi radiance", task: "Summarise build.log\nKeep it short." }, contextOf("c1"));
 
-  expect(answer).toStartWith("Started conversation c2 on Pi Radiance.");
+  expect(answer).toBe(
+    "Started conversation c2 on Pi Radiance. Its reply comes as your next message; don't do the task yourself meanwhile: carry on with other work, or end your turn.",
+  );
   expect(started).toHaveLength(1);
-  expect(started[0]!.prompt).toStartWith("Summarise build.log\n\n---\n");
+  expect(started[0]!.prompt).toStartWith("Summarise build.log\nKeep it short.\n\n---\n");
   expect(started[0]!.prompt).toContain("End with a short, plain answer");
   expect(started[0]!.title).toBeUndefined();
   expect(prompts).toEqual([]);
@@ -58,29 +68,34 @@ test("ad-hoc delegation starts a conversation on the named profile and passes it
   expect(prompts).toEqual([
     {
       conversationId: "c1",
-      text: "The task delegated to Pi Radiance finished. Treat it as leads to check, not as verified. Its agent's last message:\n\nTwo tests fail on a timeout.",
+      text: 'The task "Summarise build.log" delegated to Pi Radiance (conversation c2) finished. Treat it as leads to check, not as verified. Its agent\'s last message:\n\nTwo tests fail on a timeout.',
     },
   ]);
+  expect(storage.get("delegated")).toBeUndefined();
 });
 
 test("a profile that isn't there reaches the agent as Mirador's error", async () => {
-  const { contextOf, started } = contexts();
+  const { contextOf, started, storage } = contexts();
   await expect(delegate.run({ profile: "nope", task: "Anything" }, contextOf("c1"))).rejects.toThrow("the profiles are Pi Radiance");
   expect(started).toEqual([]);
+  expect(storage.get("delegated")).toBeUndefined();
 });
 
-test("each role resolves its own profile, model, effort, title prefix, prompt framing, and restart-safe reply framing", async () => {
+test("each role resolves its own profile, model, effort, title prefix and prompt framing, and its reply names the task across a restart", async () => {
   const storage = memoryStorage();
   const { contextOf, started, prompts } = contexts(
     {
       "scout-profile": "Local DeepSeek",
       "scout-model": "deepseek-v3",
-      "advisor-profile": "Codex",
-      "advisor-model": "gpt-5.4",
-      "advisor-effort": "xhigh",
+      "implementer-profile": "Claude Local",
+      "implementer-model": "sonnet",
+      "implementer-effort": "high",
       "reviewer-profile": "Claude Personal",
       "reviewer-model": "opus",
       "reviewer-effort": "high",
+      "advisor-profile": "Codex",
+      "advisor-model": "gpt-5.4",
+      "advisor-effort": "xhigh",
     },
     storage,
   );
@@ -92,10 +107,13 @@ test("each role resolves its own profile, model, effort, title prefix, prompt fr
   expect(started[0]!.prompt).toContain("scouting task");
   expect(started[0]!.prompt).toContain("file:line");
 
-  const advisorOut = await delegate.run({ role: "advisor", task: "Compare lock strategies\nDetails here..." }, contextOf("c1"));
-  expect(advisorOut).toStartWith("Started advisor conversation c3 on Codex.");
-  expect(started[1]).toMatchObject({ profile: "Codex", model: "gpt-5.4", effort: "xhigh", title: "Advisor: Compare lock strategies" });
-  expect(started[1]!.prompt).toContain("second opinion as an advisor");
+  const implementerOut = await delegate.run({ role: "implementer", title: "null check in auth", task: "Add a null check at host/auth.ts:44." }, contextOf("c1"));
+  expect(implementerOut).toStartWith("Started implementer conversation c3 on Claude Local.");
+  expect(started[1]).toMatchObject({ profile: "Claude Local", model: "sonnet", effort: "high", title: "Implement: null check in auth" });
+  expect(started[1]).not.toHaveProperty("worktree");
+  expect(started[1]!.prompt).toContain("implementation task");
+  expect(started[1]!.prompt).toContain("never discard changes you didn't make");
+  expect(started[1]!.prompt).toContain("Don't commit, push or land unless the task says to.");
 
   const reviewerOut = await delegate.run({ role: "reviewer", title: "Review: auth refactor", task: "Review uncommitted changes." }, contextOf("c1"));
   expect(reviewerOut).toStartWith("Started reviewer conversation c4 on Claude Personal.");
@@ -103,28 +121,71 @@ test("each role resolves its own profile, model, effort, title prefix, prompt fr
   expect(started[2]!.prompt).toContain("fresh-eyes review");
   expect(started[2]!.prompt).toContain("git diff");
 
-  // Deliver replies through fresh contexts sharing storage (simulating a Mirador restart in between).
+  const advisorOut = await delegate.run({ role: "advisor", task: "Compare lock strategies\nDetails here..." }, contextOf("c1"));
+  expect(advisorOut).toStartWith("Started advisor conversation c5 on Codex.");
+  expect(started[3]).toMatchObject({ profile: "Codex", model: "gpt-5.4", effort: "xhigh", title: "Advisor: Compare lock strategies" });
+  expect(started[3]!.prompt).toContain("second opinion as an advisor");
+
+  const restarted = contexts({}, storage);
   await host.replied!(
     { id: "c2", profile: "Local DeepSeek" },
     { text: "Found auth in host/auth.ts:12.", ended: "finished", ranOn: { model: { id: "deepseek-v3", name: "DeepSeek V3" }, effort: null } },
-    contextOf("c1"),
+    restarted.contextOf("c1"),
   );
   await host.replied!(
-    { id: "c3", profile: "Codex" },
-    { text: "Use a single queue instead of a mutex.", ended: "finished", ranOn: { model: { id: "gpt-5.4", name: "GPT-5.4" }, effort: "xhigh" } },
-    contextOf("c1"),
+    { id: "c3", profile: "Claude Local" },
+    { text: "Changed host/auth.ts; bun test passes.", ended: "finished", ranOn: { model: { id: "sonnet", name: "Sonnet 5.5" }, effort: "high" } },
+    restarted.contextOf("c1"),
   );
   await host.replied!(
     { id: "c4", profile: "Claude Personal" },
     { text: "Blocking: missing null check at host/auth.ts:44.", ended: "finished", ranOn: { model: { id: "opus", name: "Opus 5.5" }, effort: "high" } },
-    contextOf("c1"),
+    restarted.contextOf("c1"),
+  );
+  await host.replied!(
+    { id: "c5", profile: "Codex" },
+    { text: "Use a single queue instead of a mutex.", ended: "finished", ranOn: { model: { id: "gpt-5.4", name: "GPT-5.4" }, effort: "xhigh" } },
+    restarted.contextOf("c1"),
   );
 
-  expect(prompts.map(({ text }) => text)).toEqual([
-    "Scout (Local DeepSeek (DeepSeek V3)) finished. Treat paths and claims as leads to check, not as verified. Its agent's last message:\n\nFound auth in host/auth.ts:12.",
-    "Advisor (Codex (GPT-5.4, xhigh effort)) finished. Weigh their reasoning against what you see in the code — adopt what holds up and push back on what does not. Its agent's last message:\n\nUse a single queue instead of a mutex.",
-    "Reviewer (Claude Personal (Opus 5.5, high effort)) finished. Verify each finding against the code before changing anything, and address real bugs before finishing. Its agent's last message:\n\nBlocking: missing null check at host/auth.ts:44.",
+  expect(restarted.prompts.map(({ text }) => text)).toEqual([
+    'Scout "find auth middleware" (conversation c2, on Local DeepSeek (DeepSeek V3)) finished. Treat paths and claims as leads to check, not as verified. Its agent\'s last message:\n\nFound auth in host/auth.ts:12.',
+    'Implementer "null check in auth" (conversation c3, on Claude Local (Sonnet 5.5, high effort)) finished. Read its diff (git diff) and run the checks yourself before building on it or calling the work done. Its agent\'s last message:\n\nChanged host/auth.ts; bun test passes.',
+    'Reviewer "auth refactor" (conversation c4, on Claude Personal (Opus 5.5, high effort)) finished. Verify each finding against the code before changing anything, and address real bugs before finishing. Its agent\'s last message:\n\nBlocking: missing null check at host/auth.ts:44.',
+    'Advisor "Compare lock strategies" (conversation c5, on Codex (GPT-5.4, xhigh effort)) finished. Weigh their reasoning against what you see in the code — adopt what holds up and push back on what does not. Its agent\'s last message:\n\nUse a single queue instead of a mutex.',
   ]);
+  expect(prompts).toEqual([]);
+  expect(storage.get("delegated")).toBeUndefined();
+});
+
+test("a task in a worktree of its own says where it runs and where its work is; one beside the caller doesn't", async () => {
+  const caller = { folder: "/worktrees/caller", branch: "mirador/caller" };
+  const { contextOf, prompts } = contexts({ "implementer-profile": "Claude Local" }, memoryStorage(), caller);
+
+  const own = await delegate.run({ role: "implementer", title: "second fix", worktree: "own", task: "Fix the flaky test." }, contextOf("c1"));
+  expect(own).toStartWith("Started implementer conversation c2 on Claude Local in worktree /worktrees/c2 on branch mirador/c2. Its reply comes");
+  const beside = await delegate.run({ role: "implementer", title: "first fix", task: "Fix the typo." }, contextOf("c1"));
+  expect(beside).toStartWith("Started implementer conversation c3 on Claude Local. Its reply comes");
+
+  await host.replied!({ id: "c2", profile: "Claude Local", worktree: { folder: "/worktrees/c2", branch: "mirador/c2" } }, { text: "Done.", ended: "finished" }, contextOf("c1"));
+  await host.replied!({ id: "c3", profile: "Claude Local", worktree: caller }, { text: "Done.", ended: "finished" }, contextOf("c1"));
+  expect(prompts.map(({ text }) => text.split(" Read its diff")[0])).toEqual([
+    'Implementer "second fix" (conversation c2, on Claude Local) finished. Its work is in worktree /worktrees/c2 on branch mirador/c2.',
+    'Implementer "first fix" (conversation c3, on Claude Local) finished.',
+  ]);
+});
+
+test("a reply to a conversation Delegate 0.5 started still finds its role", async () => {
+  const storage = memoryStorage();
+  storage.set("started-roles", { c7: "advisor", c8: "scout" });
+  const { contextOf, prompts } = contexts({}, storage);
+
+  await host.replied!({ id: "c7", profile: "Codex" }, { text: "Use a queue.", ended: "finished" }, contextOf("c1"));
+  expect(prompts[0]!.text).toStartWith("Advisor (conversation c7, on Codex) finished. Weigh their reasoning");
+  expect(storage.get("started-roles")).toEqual({ c8: "scout" });
+
+  await host.replied!({ id: "c8", profile: "Local" }, { text: "host/auth.ts:12", ended: "finished" }, contextOf("c1"));
+  expect(prompts[1]!.text).toStartWith("Scout (conversation c8, on Local) finished.");
   expect(storage.get("started-roles")).toBeUndefined();
 });
 
@@ -153,43 +214,141 @@ test("explicit profile, model, effort, and worktree overrides win over role defa
 test("an unconfigured role throws an error naming the role and any roles that are configured", async () => {
   const none = contexts();
   await expect(delegate.run({ task: "Summarise build.log" }, none.contextOf("c1"))).rejects.toThrow("has no Scout set in Delegate");
-  await expect(delegate.run({ role: "advisor", task: "Help" }, none.contextOf("c1"))).rejects.toThrow("No profile is set for Advisor in Delegate");
+  await expect(delegate.run({ role: "implementer", task: "Fix it" }, none.contextOf("c1"))).rejects.toThrow("No profile is set for Implementer in Delegate");
 
   const partial = contexts({ "advisor-profile": "Codex", "reviewer-profile": "Claude" });
-  await expect(delegate.run({ role: "scout", task: "Search" }, partial.contextOf("c1"))).rejects.toThrow("Configured roles: advisor, reviewer.");
-  await expect(delegate.run({ task: "Search" }, partial.contextOf("c1"))).rejects.toThrow("Or pass role: advisor | reviewer.");
+  await expect(delegate.run({ role: "scout", task: "Search" }, partial.contextOf("c1"))).rejects.toThrow("Configured roles: reviewer, advisor.");
+  await expect(delegate.run({ task: "Search" }, partial.contextOf("c1"))).rejects.toThrow("Or pass role: reviewer | advisor.");
 });
 
-test("replyMessage formats role, ranOn, empty replies, and long replies cut with a pointer", () => {
-  expect(replyMessage("Local", "c2", { text: null, ended: "failed" })).toBe("The task delegated to Local failed. Its agent said nothing in words.");
-  expect(replyMessage("Codex", "c2", { text: null, ended: "stopped", ranOn: { model: { id: "gpt", name: "GPT-5.4" }, effort: "high" } }, "advisor")).toBe(
-    "Advisor (Codex (GPT-5.4, high effort)) stopped. Its agent said nothing in words.",
-  );
-  const long = replyMessage("Local", "c2", { text: "x".repeat(REPLY_LIMIT + 10), ended: "stopped" });
-  expect(long).toStartWith("The task delegated to Local stopped.");
-  expect(long).toEndWith(`${"x".repeat(10)}\n\n[Cut at ${REPLY_LIMIT} characters; conversation c2 has the whole reply.]`);
+describe("replyMessage", () => {
+  const local: StartedConversation = { id: "c2", profile: "Local" };
+
+  test("an editing task that stopped, failed or said nothing says its edits may already be on disk; a read-only role doesn't", () => {
+    expect(replyMessage(local, { text: null, ended: "failed" })).toBe(
+      "The task delegated to Local (conversation c2) failed. Its edits may already be on disk: check git status and git diff before sending the task again. Its agent said nothing in words.",
+    );
+    expect(replyMessage(local, { text: "Half done.", ended: "stopped" }, { role: "implementer", label: "fix" })).toStartWith(
+      'Implementer "fix" (conversation c2, on Local) stopped. Its edits may already be on disk: check git status and git diff before sending the task again. Read its diff',
+    );
+    expect(replyMessage(local, { text: null, ended: "finished" }, { role: "implementer" })).toContain("Its edits may already be on disk");
+    expect(replyMessage(local, { text: "All done.", ended: "finished" }, { role: "implementer" })).not.toContain("Its edits may already be on disk");
+    expect(
+      replyMessage({ id: "c2", profile: "Codex" }, { text: null, ended: "stopped", ranOn: { model: { id: "gpt", name: "GPT-5.4" }, effort: "high" } }, { role: "advisor" }),
+    ).toBe("Advisor (conversation c2, on Codex (GPT-5.4, high effort)) stopped. Its agent said nothing in words.");
+  });
+
+  test("an editing task in its own worktree says to look there", () => {
+    const inWorktree: StartedConversation = { id: "c2", profile: "Local", worktree: { folder: "/worktrees/c2", branch: "mirador/c2" } };
+    expect(replyMessage(inWorktree, { text: null, ended: "failed" }, { role: "implementer", ownWorktree: true })).toBe(
+      "Implementer (conversation c2, on Local) failed. Its work is in worktree /worktrees/c2 on branch mirador/c2. Its edits may already be on disk: check git status and git diff in its worktree before sending the task again. Its agent said nothing in words.",
+    );
+  });
+
+  test("a long reply is cut with a pointer to the conversation", () => {
+    const long = replyMessage(local, { text: "x".repeat(REPLY_LIMIT + 10), ended: "finished" });
+    expect(long).toStartWith("The task delegated to Local (conversation c2) finished. Treat it as leads to check");
+    expect(long).toEndWith(`${"x".repeat(10)}\n\n[Cut at ${REPLY_LIMIT} characters; conversation c2 has the whole reply.]`);
+  });
 });
 
-test("guidanceFor lists only configured roles with their model and effort, and returns null when none are set", () => {
-  expect(host.guidanceFor!(() => null)).toBeNull();
+test("the reply names a task by its title without the role's prefix, else by its first line cut to 60 characters", async () => {
+  const { contextOf, prompts } = contexts({ "scout-profile": "Local" });
+  await delegate.run({ role: "scout", title: "scout: where is auth", task: "Find auth." }, contextOf("c1"));
+  await delegate.run({ role: "scout", task: `${"word ".repeat(20)}\nmore` }, contextOf("c1"));
+  await host.replied!({ id: "c2", profile: "Local" }, { text: "a", ended: "finished" }, contextOf("c1"));
+  await host.replied!({ id: "c3", profile: "Local" }, { text: "b", ended: "finished" }, contextOf("c1"));
+  expect(prompts[0]!.text).toStartWith('Scout "where is auth" (conversation c2');
+  const label = prompts[1]!.text.match(/^Scout "([^"]+)"/)![1]!;
+  expect(label).toHaveLength(60);
+  expect(label).toEndWith("…");
+});
 
-  const scoutOnly = host.guidanceFor!((id) => ({ "scout-profile": "Claude Qwen 27b" })[id] ?? null)?.instructions;
-  expect(scoutOnly).toContain('role: "scout" (Claude Qwen 27b)');
-  expect(scoutOnly).not.toContain('role: "advisor"');
-  expect(scoutOnly).not.toContain('role: "reviewer"');
+describe("guidanceFor", () => {
+  const allRoles = {
+    "scout-profile": "Local DeepSeek",
+    "implementer-profile": "Claude Local",
+    "implementer-model": "sonnet",
+    "reviewer-profile": "Claude Personal",
+    "reviewer-model": "opus",
+    "advisor-profile": "Codex",
+    "advisor-model": "gpt-5.4",
+    "advisor-effort": "xhigh",
+  };
 
-  const allThree = host.guidanceFor!(
-    (id) =>
-      ({
-        "scout-profile": "Local DeepSeek",
-        "advisor-profile": "Codex",
-        "advisor-model": "gpt-5.4",
-        "advisor-effort": "xhigh",
-        "reviewer-profile": "Claude Personal",
-        "reviewer-model": "opus",
-      })[id] ?? null,
-  )?.instructions;
-  expect(allThree).toContain('role: "scout" (Local DeepSeek)');
-  expect(allThree).toContain('role: "advisor" (Codex (gpt-5.4, xhigh effort))');
-  expect(allThree).toContain('role: "reviewer" (Claude Personal (opus))');
+  test("gives nothing while no role is set", () => {
+    expect(host.guidanceFor!(() => null)).toBeNull();
+    expect(host.guidanceFor!(settingsOf({ delegation: "lead" }))).toBeNull();
+  });
+
+  test("lists only the configured roles, in the order work goes through them, and puts delegate straight into the tool list", () => {
+    const scoutOnly = host.guidanceFor!(settingsOf({ "scout-profile": "Claude Qwen 27b" }))!;
+    expect(scoutOnly.instructions).toContain('role: "scout" (Claude Qwen 27b)');
+    for (const role of ["implementer", "reviewer", "advisor"]) expect(scoutOnly.instructions).not.toContain(`role: "${role}"`);
+    expect(scoutOnly.often).toBe("- delegate: the roles set up for this profile, without being asked: broad reading to a scout.");
+    expect(scoutOnly.directTools).toEqual(["delegate"]);
+    expect(scoutOnly.reminder).toBeUndefined();
+
+    const all = host.guidanceFor!(settingsOf(allRoles))!;
+    expect(all.instructions).toStartWith("- delegate: the user set up these roles for you to hand work to, so use them without asking, in place of any built-in subagent tool");
+    const roleLines = all.instructions!.split("\n").slice(1);
+    expect(roleLines.map((line) => line.match(/role: "(\w+)" \(([^—]+)\) —/)?.slice(1))).toEqual([
+      ["scout", "Local DeepSeek"],
+      ["implementer", "Claude Local (sonnet)"],
+      ["reviewer", "Claude Personal (opus)"],
+      ["advisor", "Codex (gpt-5.4, xhigh effort)"],
+    ]);
+    expect(all.instructions).not.toContain("lead and delegate");
+  });
+
+  const roleLine = (guidance: { instructions?: string }, role: string) => guidance.instructions!.split("\n").find((line) => line.includes(`role: "${role}"`))!;
+
+  test("Lead and delegate adds a line on leading the work and a reminder with each message, naming only the roles set", () => {
+    const all = host.guidanceFor!(settingsOf({ ...allRoles, delegation: "lead" }))!;
+    expect(all.instructions!.split("\n").at(-1)).toBe(
+      "  Delegation is set to lead and delegate for this profile: you lead the work and hand it out. Plan it, hand each piece to its role as its line says, check what comes back, and commit.",
+    );
+    expect(all.reminder).toBe(
+      "Delegate (lead and delegate): send searches that take reading more than three files to a scout; every change to two or more files, however small or mechanical, to the implementer; every diff to the reviewer before you commit; a hard call to the advisor. Edit a single file yourself only for a few lines. Check what comes back before building on it.",
+    );
+
+    const scoutOnly = host.guidanceFor!(settingsOf({ "scout-profile": "Local", delegation: "lead" }))!;
+    expect(scoutOnly.reminder).toBe("Delegate (lead and delegate): send searches that take reading more than three files to a scout. Check what comes back before building on it.");
+
+    expect(host.guidanceFor!(settingsOf({ ...allRoles, delegation: "when-it-helps" }))!.reminder).toBeUndefined();
+  });
+
+  test("while it leads, each role's line and its part of the reminder follow the profile's With Lead choice", () => {
+    const chosen = host.guidanceFor!(
+      settingsOf({ ...allRoles, delegation: "lead", "scout-lead": "beyond-1-file", "implementer-lead": "beyond-5-lines", "reviewer-lead": "work-done" }),
+    )!;
+    expect(roleLine(chosen, "scout")).toContain("— every lookup beyond one file you already know of: send the question to a scout");
+    expect(roleLine(chosen, "scout")).toContain("Read only a file you already know of yourself.");
+    expect(roleLine(chosen, "implementer")).toContain("— every change of more than five lines in total, in one file or several, however mechanical, once you know what to change");
+    expect(roleLine(chosen, "implementer")).toEndWith("Make a change of up to five lines yourself.");
+    expect(roleLine(chosen, "reviewer")).toEndWith("— once before you call the work done, over all its commits.");
+    expect(roleLine(chosen, "advisor")).toEndWith("— after a fix attempt fails without a clear cause, or before a design choice that is hard to undo.");
+    expect(chosen.reminder).toBe(
+      "Delegate (lead and delegate): send every lookup beyond one file to a scout; every change of more than five lines, however mechanical, to the implementer; the whole change to the reviewer before you call the work done; a hard call to the advisor. Make a change of up to five lines yourself. Check what comes back before building on it.",
+    );
+
+    const big = host.guidanceFor!(settingsOf({ "implementer-profile": "Claude Local", delegation: "lead", "implementer-lead": "big", "scout-lead": "broad-only" }))!;
+    expect(roleLine(big, "implementer")).toContain("— changes to four or more files, or with tests to write, once you know what to change");
+    expect(big.reminder).toBe(
+      "Delegate (lead and delegate): send changes to four or more files, or with tests to write, to the implementer. Make smaller changes yourself. Check what comes back before building on it.",
+    );
+  });
+
+  test("a With Lead value the plugin doesn't know reads as the role's default", () => {
+    const unknown = host.guidanceFor!(settingsOf({ ...allRoles, delegation: "lead", "implementer-lead": "everything", "reviewer-lead": "" }))!;
+    expect(unknown.reminder).toBe(host.guidanceFor!(settingsOf({ ...allRoles, delegation: "lead" }))!.reminder);
+  });
+
+  test("with When it helps, the lines leave the sizes to the agent's judgement whatever With Lead says", () => {
+    const helping = host.guidanceFor!(settingsOf({ ...allRoles, "implementer-lead": "beyond-5-lines", "scout-lead": "beyond-1-file", "reviewer-lead": "work-done" }))!;
+    expect(roleLine(helping, "scout")).toContain("— open-ended searches, and questions that take reading more than three files: send the question to a scout");
+    expect(roleLine(helping, "implementer")).toContain("— edits across several files, or with tests to write or run, once you know what to change");
+    expect(roleLine(helping, "implementer")).toEndWith("Make small edits, and edits to a file you already have open, yourself.");
+    expect(roleLine(helping, "reviewer")).toEndWith("— once before committing a change of more than a few lines, and before calling substantial work done.");
+  });
 });

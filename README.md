@@ -6,21 +6,34 @@ A [Mirador](https://github.com/getmirador/mirador) plugin that lets an agent han
 
 Configure any combination of roles per profile under **Profiles → Plugins → Delegate** (and override any of them for a single conversation from the **Plugins → Delegate** side panel in the conversation's header):
 
-- **Scout** — cheap, fast, parallel exploration: broad codebase searches, reading logs, summarizing files, and triaging lists so noisy reads stay out of the main context. The agent uses Scout proactively without asking.
-- **Advisor** — strong reasoning / cross-family second opinion: unblocking tough bugs, challenging assumptions, and weighing architectural trade-offs. The agent uses Advisor selectively when stuck, facing real design trade-offs, or when you ask.
-- **Reviewer** — fresh-eyes review: inspects `git diff` and touched files in the same workspace or worktree without author bias, grouping concrete findings by severity (`Blocking`, `Worth fixing`, `Minor`). The agent uses Reviewer before finishing substantial or risky changes, or when you ask.
+- **Scout** — cheap, fast, parallel exploration: broad codebase searches, reading logs, summarizing files, and triaging lists so noisy reads stay out of the main context. The agent sends a scout questions that take reading more than three files, several at once when they're independent.
+- **Implementer** — makes a worked-out code change in the caller's folder: edits across several files, or with tests to write or run, once the agent knows what to change. It keeps to the task's scope, never discards changes it didn't make, runs the checks the task names, and doesn't commit unless told to. One works in the caller's folder at a time; `worktree: "own"` runs another in a git worktree of its own. The caller reads its diff and runs the checks before building on it.
+- **Reviewer** — fresh-eyes review: inspects `git diff` and touched files in the same workspace or worktree without author bias, grouping concrete findings by severity (`Blocking`, `Worth fixing`, `Minor`). The agent asks for one before committing a change of more than a few lines.
+- **Advisor** — strong reasoning / cross-family second opinion: unblocking tough bugs, challenging assumptions, and weighing architectural trade-offs. The agent asks after a fix attempt fails without a clear cause, or before a design choice that is hard to undo.
 
 Each role has **Profile** (any profile, including the current one), **Model**, and **Effort** (shown when that profile's agent offers effort levels). Leave a role set to **None** to disable it; unconfigured roles add zero tokens to the agent's instructions. Existing `Delegate to` / `Delegate model` settings migrate automatically into **Scout**.
+
+Once a profile has a role set, its agent uses the roles without being asked, in place of a built-in subagent tool such as Claude Code's Agent tool, and `delegate` is in its tool list itself rather than behind `use_tool`.
+
+### Delegation
+
+- **When it helps** (the default): the agent hands work to the roles when it's worth it, as the limits above say.
+- **Lead and delegate**: the agent leads the work and hands it out: it plans, hands each role its share, checks what comes back, and commits. Each role's **With Lead** choice sets its share as a firm count rather than the agent's judgement, which kept even seven-file changes to itself as "small and mechanical":
+  - Scout: searches that take reading more than 3 files (the default), any lookup beyond 1 file, or only broad searches.
+  - Implementer: every change to 2 or more files, however small (the default), every change beyond 5 lines, or only big changes (4 or more files, or tests to write). The agent makes the rest itself.
+  - Reviewer: every commit (the default), commits beyond 20 lines, or once when the work is done.
+
+  The Advisor stays on the agent's judgement. A short reminder of the shares goes with each message you send, since instructions alone fade over a long conversation; messages from plugins, jobs and Mirador itself go without it.
 
 ## How it works
 
 - `delegate({ role?, task, title?, profile?, model?, effort?, worktree? })` starts the conversation in the same workspace (or worktree) and returns at once. If the calling conversation bypasses permissions, the new one does too.
 - Leaving `role` out runs ad-hoc delegation to `profile` (or Scout's configured profile if omitted).
-- When the delegated conversation's first turn ends, its last message reaches the calling agent as its next message (cut at 8,000 characters), labelled with the role and the model/effort it actually ran on. A caller still at work takes the reply into its turn once running tools finish. Mirador restarts preserve role tracking and deliver the reply.
-- Mirador shows the task above the calling conversation's composer, where you can stop it, and nests it under the caller in the sidebar with a role-prefixed title (`Scout: …`, `Advisor: …`, `Review: …`).
+- When the delegated conversation's first turn ends, its last message reaches the calling agent as its next message (cut at 8,000 characters), headed with the role, the task's title and the model/effort it actually ran on, e.g. `Scout "find auth middleware" (conversation …, on Claude (haiku)) finished.` A task that ran in its own worktree says where; an editing task that stopped or failed says its edits may already be on disk, so the caller checks `git status` before sending it again. A caller still at work takes the reply into its turn once running tools finish. Mirador restarts preserve what each task was and deliver the reply.
+- Mirador shows the task above the calling conversation's composer, where you can stop it, and nests it under the caller in the sidebar with a role-prefixed title (`Scout: …`, `Implement: …`, `Review: …`, `Advisor: …`).
 - A delegated conversation can't delegate again.
 
-Needs Mirador's plugin API 31 (`profileSettingGroups`, `all-profiles`, `effortsOf`, and `legacyId`).
+Needs Mirador's plugin API 37, which puts `delegate` straight into the tool list (`directTools`) and gives the Lead and delegate reminder (`reminder`).
 
 ## Develop
 

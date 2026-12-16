@@ -1,5 +1,5 @@
 /**
- * Mirador's canvas plugin API, version 31, as this plugin uses it. Mirador doesn't publish these types yet, so this is a
+ * Mirador's canvas plugin API, version 37, as this plugin uses it. Mirador doesn't publish these types yet, so this is a
  * subset of its shared/canvas-plugins.ts.
  */
 
@@ -111,7 +111,7 @@ export interface StartedConversation {
   id: string;
   /** The profile's name as Mirador has it. */
   profile: string;
-  /** The git worktree it works in, when started with worktree. */
+  /** The git worktree it works in: its own, when started with worktree, or the caller's, when the caller works in one. */
   worktree?: { folder: string; branch: string };
 }
 
@@ -137,6 +137,23 @@ export interface CanvasTool<Data = unknown> {
   run(input: unknown, context: CanvasToolContext<Data>): string | Promise<string>;
   /** Not in the agent's tool list, for a tool rarely called: the agent reads its description and input schema through use_tool, and runs it the same way, on every agent. */
   onDemand?: boolean;
+}
+
+/** What a plugin adds for one conversation from what its profile set, as `guidanceFor` answers. */
+export interface ProfileGuidance {
+  instructions?: string;
+  often?: string;
+  /**
+   * Tools of the plugin's own, by name, that go straight into this conversation's tool list, with their descriptions,
+   * rather than through use_tool, which still runs them. Plugin API 37 brought it.
+   */
+  directTools?: string[];
+  /**
+   * A short line the agent hears with each message the user sends, before it: what the agent should keep in mind turn
+   * after turn, which instructions alone lose over a long conversation. Messages from plugins, jobs and Mirador itself go
+   * without it. Plugin API 37 brought it.
+   */
+  reminder?: string;
 }
 
 /** What the agent hears with the user's next message; heard() runs once that message went. */
@@ -182,7 +199,7 @@ export interface CanvasHost<Data = unknown> {
   replied?(started: StartedConversation, reply: ConversationReply, context: CanvasActionContext<Data>): void | Promise<void>;
   /**
    * More lines of guidance for one conversation, from what its profile set, as `profileSetting` reads it; a conversation
-   * a plugin's tool started gets none.
+   * a plugin's tool started gets none, and nor does a side chat or a room's.
    */
-  guidanceFor?(profileSetting: (id: string) => string | null): { instructions?: string; often?: string } | null;
+  guidanceFor?(profileSetting: (id: string) => string | null): ProfileGuidance | null;
 }
