@@ -7,7 +7,7 @@ export const REPLY_LIMIT = 8000;
 export const DELEGATE_ROLES = ["scout", "implementer", "reviewer", "advisor"] as const;
 export type DelegateRole = (typeof DELEGATE_ROLES)[number];
 
-export const LEAD_AND_DELEGATE = "lead";
+export const FIXED_RULES = "lead";
 
 interface RoleSpec {
   id: DelegateRole;
@@ -337,17 +337,29 @@ function leadShareOf(role: DelegateRole, profileSetting: (id: string) => string 
 function leadReminder(roles: DelegateRole[], profileSetting: (id: string) => string | null) {
   const handOut = roles.map((role) => leadShareOf(role, profileSetting)?.handOut ?? HANDED_OUT[role]);
   const ownEdits = roles.includes("implementer") ? ` ${leadShareOf("implementer", profileSetting)!.keeps}` : "";
-  return `Delegate (lead and delegate): send ${handOut.join("; ")}.${ownEdits} Check what comes back before building on it.`;
+  return `Delegate (fixed rules): send ${handOut.join("; ")}.${ownEdits} Check what comes back before building on it.`;
 }
 
-/** What the agent will do with these settings, for Mirador's What happens box: how it works with the roles, then each role in turn. */
+/**
+ * What the agent will do with these settings, for Mirador's What happens box: how it works with the roles, then each role in turn.
+ * With no role set it still says what the chosen Delegation mode will do, or the switch would seem to do nothing.
+ */
 export function describeSettings(profileSetting: (id: string) => string | null): string {
-  if (configuredRoles(profileSetting).length === 0) return "No role has a profile, so the agent does all the work itself unless you ask it to delegate to a profile.";
-  const leads = profileSetting("delegation") === LEAD_AND_DELEGATE;
-  const plan = leads
-    ? "The agent plans the work, hands it out by these rules, checks what comes back, and commits. A reminder of the rules goes with every message you send."
-    : "The agent decides when a role is worth it. Nothing is added to your messages.";
-  return [plan, "", ...DELEGATE_ROLES.map((role) => roleDescription(role, leads, profileSetting))].join("\n");
+  const leads = profileSetting("delegation") === FIXED_RULES;
+  if (configuredRoles(profileSetting).length === 0) {
+    return [
+      "No role has a profile yet, so the agent does all the work itself unless you ask it to delegate.",
+      "",
+      `Give a role a profile and the agent ${howTheAgentWorksWithRoles(leads, "reading, changes and reviews by the rule you set under each role's Takes")}`,
+    ].join("\n");
+  }
+  return [`The agent ${howTheAgentWorksWithRoles(leads, "each piece by the rules below")}`, "", ...DELEGATE_ROLES.map((role) => roleDescription(role, leads, profileSetting))].join("\n");
+}
+
+function howTheAgentWorksWithRoles(leads: boolean, handedOutBy: string) {
+  return leads
+    ? `leads: it plans the work, hands out ${handedOutBy}, checks what comes back, and commits. A reminder of the rules goes with every message you send.`
+    : "decides on its own when a role is worth it, and may keep work a role could take. Nothing is added to your messages.";
 }
 
 function roleDescription(role: DelegateRole, leads: boolean, profileSetting: (id: string) => string | null) {
@@ -458,13 +470,13 @@ const host: CanvasHost = {
   guidanceFor(profileSetting): ProfileGuidance | null {
     const roles = configuredRoles(profileSetting);
     if (roles.length === 0) return null;
-    const leads = profileSetting("delegation") === LEAD_AND_DELEGATE;
+    const leads = profileSetting("delegation") === FIXED_RULES;
     const lines = roles.map(({ role, profile, model, effort }) =>
       ROLE_SPECS[role].guidance(formatConfiguredTarget(profile, model, effort), leads ? leadShareOf(role, profileSetting) : undefined),
     );
     const roleIds = roles.map(({ role }) => role);
     const leadLine = leads
-      ? ["  Delegation is set to lead and delegate for this profile: you lead the work and hand it out. Plan it, hand each piece to its role as its line says, check what comes back, and commit."]
+      ? ["  Delegation is set to fixed rules for this profile: you lead the work and hand it out. Plan it, hand each piece to its role as its line says, check what comes back, and commit."]
       : [];
     return {
       instructions: [

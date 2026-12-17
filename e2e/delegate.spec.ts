@@ -37,7 +37,7 @@ async function sendAndWait(page: Page, text: string) {
 
 /** What the agent hears before each message the user sends once the profile leads, with all four roles set and the Implementer's Takes at Changes beyond 5 lines. */
 const LEAD_REMINDER =
-  "Delegate (lead and delegate): send searches that take reading more than three files to a scout; every change of more than five lines, however mechanical, to the implementer; every diff to the reviewer before you commit; a hard call to the advisor. Make a change of up to five lines yourself. Check what comes back before building on it.";
+  "Delegate (fixed rules): send searches that take reading more than three files to a scout; every change of more than five lines, however mechanical, to the implementer; every diff to the reviewer before you commit; a hard call to the advisor. Make a change of up to five lines yourself. Check what comes back before building on it.";
 
 /** One side of a two-way switch, which is a radio inside its label. */
 const segment = (group: Locator, label: string) => group.locator("label", { hasText: label });
@@ -46,7 +46,7 @@ const escaped = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 /** The heading of a role's reply: the role, the task's label, the conversation, and what it ran on. */
 const roleReply = (role: string, label: string, ranOn: string) => new RegExp(`${role} "${escaped(label)}" \\(conversation [0-9a-f-]+, on ${escaped(ranOn)}\\) finished\\.`);
 
-test("delegate supports ad-hoc tasks, configured Scout, Implementer, Reviewer and Advisor roles with profile and conversation overrides, and Lead and delegate", async ({ page }) => {
+test("delegate supports ad-hoc tasks, configured Scout, Implementer, Reviewer and Advisor roles with profile and conversation overrides, and Fixed rules", async ({ page }) => {
   await page.setViewportSize({ width: 1200, height: 850 });
   await helpers().signIn(page, host);
   await helpers().addWorkspace(page, host.projectDir);
@@ -111,11 +111,16 @@ test("delegate supports ad-hoc tasks, configured Scout, Implementer, Reviewer an
     const delegation = row.getByRole("radiogroup", { name: "Profile Delegation" });
     const whatHappens = row.getByRole("region", { name: "What happens" });
 
-    await expect(segment(delegation, "When it helps")).toHaveAttribute("data-chosen", "true");
+    await expect(segment(delegation, "Agent decides")).toHaveAttribute("data-chosen", "true");
     await expect(row.locator(".plugin-field:has([role=radiogroup]) + .what-happens + .plugin-setting-group"), "the Delegation switch, then What happens, then the roles").toBeVisible();
-    await expect(whatHappens).toContainText("No role has a profile, so the agent does all the work itself unless you ask it to delegate to a profile.");
+    await expect(whatHappens).toContainText("No role has a profile yet, so the agent does all the work itself unless you ask it to delegate.");
+    await expect(whatHappens, "with no role set it still says what the chosen mode will do").toContainText("Give a role a profile and the agent decides on its own when a role is worth it");
+    await segment(delegation, "Fixed rules").click();
+    await expect(whatHappens).toContainText("Give a role a profile and the agent leads: it plans the work, hands out reading, changes and reviews by the rule you set under each role's Takes");
+    await segment(delegation, "Agent decides").click();
+    await expect(whatHappens).toContainText("Give a role a profile and the agent decides on its own");
     await expect(scout, "a role with no profile folds").toHaveClass(/folded/);
-    await expect(row.locator(".plugin-summary")).toHaveText("Delegation: When it helps · None configured");
+    await expect(row.locator(".plugin-summary")).toHaveText("Delegation: Agent decides · None configured");
 
     await expect(scout.getByLabel("Profile Scout · Model")).toHaveCount(0);
     await scout.getByLabel("Profile Scout · Profile").selectOption({ label: workerName });
@@ -132,13 +137,13 @@ test("delegate supports ad-hoc tasks, configured Scout, Implementer, Reviewer an
     await reviewer.getByLabel("Profile Reviewer · Model").selectOption({ label: "Opus" });
     await reviewer.getByLabel("Profile Reviewer · Effort").selectOption({ label: "Low" });
 
-    await expect(row.getByLabel(/ · Takes$/), "Takes is only for Lead and delegate").toHaveCount(0);
-    await expect(whatHappens).toContainText("The agent decides when a role is worth it. Nothing is added to your messages.");
+    await expect(row.getByLabel(/ · Takes$/), "Takes is only for Fixed rules").toHaveCount(0);
+    await expect(whatHappens).toContainText("The agent decides on its own when a role is worth it, and may keep work a role could take. Nothing is added to your messages.");
     await expect(whatHappens).toContainText(`Scout (${workerName} · haiku) gets open-ended searches`);
     await expect(whatHappens).toContainText(`Reviewer (${delegatorName} · opus · low effort) looks at a change of more than a few lines`);
     await dialog.getByRole("button", { name: "Save" }).click();
     await expect(dialog.locator(".saved")).toHaveText("Saved");
-    await expect(row.locator(".plugin-summary")).toHaveText("Delegation: When it helps · Scout, Implementer, Reviewer, and Advisor");
+    await expect(row.locator(".plugin-summary")).toHaveText("Delegation: Agent decides · Scout, Implementer, Reviewer, and Advisor");
     await dialog.getByRole("button", { name: "Close" }).click();
     await expect.poll(() => helpers().canvasToolNames(host, conversationId)).toContain("delegate");
   });
@@ -178,19 +183,19 @@ test("delegate supports ad-hoc tasks, configured Scout, Implementer, Reviewer an
 
     const delegation = panel.getByRole("radiogroup", { name: "Delegation" });
     await expect(panel.getByLabel(/ · Takes$/)).toHaveCount(0);
-    await segment(delegation, "Lead and delegate").click();
-    await expect(panel.getByLabel(/ · Takes$/), "the conversation's own Lead and delegate shows Takes").toHaveCount(3);
-    await expect(whatHappens).toContainText("The agent plans the work, hands it out by these rules, checks what comes back, and commits.");
+    await segment(delegation, "Fixed rules").click();
+    await expect(panel.getByLabel(/ · Takes$/), "the conversation's own Fixed rules shows Takes").toHaveCount(3);
+    await expect(whatHappens).toContainText("The agent leads: it plans the work, hands out each piece by the rules below, checks what comes back, and commits.");
 
     await panel.getByRole("button", { name: "Reset to profile" }).click();
     await expect(settings.locator('.conversation-plugin-row[data-plugin="delegate"] .conversation-plugin-override-badge')).toHaveCount(0);
     await expect(panel.getByLabel(/ · Takes$/)).toHaveCount(0);
-    await expect(whatHappens).toContainText("The agent decides when a role is worth it.");
+    await expect(whatHappens).toContainText("The agent decides on its own when a role is worth it");
     await expect(whatHappens).toContainText(`Advisor (${workerName} · opus · high effort)`);
     await page.keyboard.press("Escape");
   });
 
-  await test.step("Lead and delegate shows each role's Takes, says what happens, and puts a reminder of the shares before each message the user sends, and not before a delegated task's reply", async () => {
+  await test.step("Fixed rules shows each role's Takes, says what happens, and puts a reminder of the shares before each message the user sends, and not before a delegated task's reply", async () => {
     await sendAndWait(page, "SAY Before leading.");
     expect(agentSaw()).not.toContain(`${LEAD_REMINDER}\n\nSAY Before leading.`);
 
@@ -198,18 +203,18 @@ test("delegate supports ad-hoc tasks, configured Scout, Implementer, Reviewer an
     await dialog.locator(".profile-list li", { hasText: delegatorName }).click();
     await helpers().openProfileTab(dialog, "Plugins");
     const row = await helpers().openPluginRow(dialog, "Delegate");
-    await segment(row.getByRole("radiogroup", { name: "Profile Delegation" }), "Lead and delegate").click();
+    await segment(row.getByRole("radiogroup", { name: "Profile Delegation" }), "Fixed rules").click();
     await expect(row.getByLabel(/ · Takes$/), "Scout, Implementer and Reviewer get Takes; the Advisor stays on judgement").toHaveCount(3);
     await row.locator('[data-group="implementer"]').getByLabel("Profile Implementer · Takes").selectOption({ label: "Changes beyond 5 lines" });
     const whatHappens = row.getByRole("region", { name: "What happens" });
-    await expect(whatHappens).toContainText("The agent plans the work, hands it out by these rules, checks what comes back, and commits.");
+    await expect(whatHappens).toContainText("The agent leads: it plans the work, hands out each piece by the rules below, checks what comes back, and commits.");
     await expect(whatHappens, "What happens follows the unsaved Takes").toContainText(`Implementer (${workerName}) gets every change of more than 5 lines. The agent makes changes of up to 5 lines itself.`);
     await dialog.getByRole("button", { name: "Save" }).click();
     await expect(dialog.locator(".saved")).toHaveText("Saved");
-    await expect(row.locator(".plugin-summary")).toHaveText("Delegation: Lead and delegate · Scout, Implementer, Reviewer, and Advisor");
+    await expect(row.locator(".plugin-summary")).toHaveText("Delegation: Fixed rules · Scout, Implementer, Reviewer, and Advisor");
     await dialog.getByRole("button", { name: "Close" }).click();
     const summary = (await helpers().conversationSettings(page)).locator('.conversation-plugin-row[data-plugin="delegate"] .conversation-plugin-summary');
-    await expect(summary).toHaveText("Delegation: Lead and delegate · Scout, Implementer, Reviewer, and Advisor");
+    await expect(summary).toHaveText("Delegation: Fixed rules · Scout, Implementer, Reviewer, and Advisor");
     await page.keyboard.press("Escape");
 
     await sendAndWait(page, "SAY Leading now.");

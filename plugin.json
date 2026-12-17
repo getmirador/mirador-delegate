@@ -2,11 +2,11 @@
   "name": "delegate",
   "title": "Delegate",
   "icon": "icon.svg",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "api": 38,
   "tellsCaller": true,
   "tagline": "Delegate scouting, implementation, code review and advice to specialized profiles and models.",
-  "description": "Hand tasks to specialized profiles and models: a fast Scout for reading and search, an Implementer for worked-out code changes, a Reviewer for fresh-eyes diff reviews, and an Advisor for second opinions on hard bugs and design choices — plus ad-hoc delegation to any profile. Set Delegation to Lead and delegate and the agent plans the work and hands it out.",
+  "description": "Hand tasks to specialized profiles and models: a fast Scout for reading and search, an Implementer for worked-out code changes, a Reviewer for fresh-eyes diff reviews, and an Advisor for second opinions on hard bugs and design choices — plus ad-hoc delegation to any profile. Set Delegation to Fixed rules and the agent plans the work and hands out reading, changes and reviews by rules you pick.",
   "canvas": { "host": "host.ts", "view": "view.js" },
   "profileSettingGroups": [
     {
@@ -40,8 +40,8 @@
       "label": "Delegation",
       "display": "segmented",
       "choices": [
-        { "value": "when-it-helps", "label": "When it helps" },
-        { "value": "lead", "label": "Lead and delegate" }
+        { "value": "when-it-helps", "label": "Agent decides" },
+        { "value": "lead", "label": "Fixed rules" }
       ],
       "default": "when-it-helps"
     },
