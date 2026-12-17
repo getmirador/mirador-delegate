@@ -1,5 +1,5 @@
 /**
- * Mirador's canvas plugin API, version 37, as this plugin uses it. Mirador doesn't publish these types yet, so this is a
+ * Mirador's canvas plugin API, version 38, as this plugin uses it. Mirador doesn't publish these types yet, so this is a
  * subset of its shared/canvas-plugins.ts.
  */
 
@@ -202,4 +202,12 @@ export interface CanvasHost<Data = unknown> {
    * a plugin's tool started gets none, and nor does a side chat or a room's.
    */
   guidanceFor?(profileSetting: (id: string) => string | null): ProfileGuidance | null;
+  /**
+   * What the plugin will do with these settings, in a few lines of markdown, as `setting` reads them: the What happens
+   * box above the settings in Profiles, for the settings the dialog holds, saved or not, and in a conversation's
+   * settings, for its own. Null for none. Mirador asks again whenever the settings change, and waits a second at most
+   * for an answer it gets as a promise, so a plugin answers from the settings alone. The box shows on screen: say
+   * whether a secret is set, never its value. Plugin API 38 brought it.
+   */
+  describeSettings?(setting: (id: string) => string | null): string | null | Promise<string | null>;
 }

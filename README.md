@@ -11,14 +11,16 @@ Configure any combination of roles per profile under **Profiles → Plugins → 
 - **Reviewer** — fresh-eyes review: inspects `git diff` and touched files in the same workspace or worktree without author bias, grouping concrete findings by severity (`Blocking`, `Worth fixing`, `Minor`). The agent asks for one before committing a change of more than a few lines.
 - **Advisor** — strong reasoning / cross-family second opinion: unblocking tough bugs, challenging assumptions, and weighing architectural trade-offs. The agent asks after a fix attempt fails without a clear cause, or before a design choice that is hard to undo.
 
-Each role has **Profile** (any profile, including the current one), **Model**, and **Effort** (shown when that profile's agent offers effort levels). Leave a role set to **None** to disable it; unconfigured roles add zero tokens to the agent's instructions. Existing `Delegate to` / `Delegate model` settings migrate automatically into **Scout**.
+Each role has **Profile** (any profile, including the current one), **Model**, and **Effort** (shown when that profile's agent offers effort levels). Leave a role set to **None** to disable it: it folds to one line, and adds zero tokens to the agent's instructions. Existing `Delegate to` / `Delegate model` settings migrate automatically into **Scout**.
 
 Once a profile has a role set, its agent uses the roles without being asked, in place of a built-in subagent tool such as Claude Code's Agent tool, and `delegate` is in its tool list itself rather than behind `use_tool`.
 
 ### Delegation
 
+A two-way switch above the roles, with a **What happens** box under it that says in plain words what the agent will do with these settings: how it works with the roles, and what each role gets and runs on. Both show in Profiles and in a conversation's settings, where the box follows the conversation's own choices.
+
 - **When it helps** (the default): the agent hands work to the roles when it's worth it, as the limits above say.
-- **Lead and delegate**: the agent leads the work and hands it out: it plans, hands each role its share, checks what comes back, and commits. Each role's **With Lead** choice sets its share as a firm count rather than the agent's judgement, which kept even seven-file changes to itself as "small and mechanical":
+- **Lead and delegate**: the agent leads the work and hands it out: it plans, hands each role its share, checks what comes back, and commits. Each role's **Takes** choice, shown only under Lead and delegate, sets its share as a firm count rather than the agent's judgement, which kept even seven-file changes to itself as "small and mechanical":
   - Scout: searches that take reading more than 3 files (the default), any lookup beyond 1 file, or only broad searches.
   - Implementer: every change to 2 or more files, however small (the default), every change beyond 5 lines, or only big changes (4 or more files, or tests to write). The agent makes the rest itself.
   - Reviewer: every commit (the default), commits beyond 20 lines, or once when the work is done.
@@ -33,7 +35,7 @@ Once a profile has a role set, its agent uses the roles without being asked, in 
 - Mirador shows the task above the calling conversation's composer, where you can stop it, and nests it under the caller in the sidebar with a role-prefixed title (`Scout: …`, `Implement: …`, `Review: …`, `Advisor: …`).
 - A delegated conversation can't delegate again.
 
-Needs Mirador's plugin API 37, which puts `delegate` straight into the tool list (`directTools`) and gives the Lead and delegate reminder (`reminder`).
+Needs Mirador's plugin API 38, which draws Delegation as a switch, shows Takes only under Lead and delegate (`shownWhen` naming a choice) and gives the What happens box (`describeSettings`); API 37 brought `delegate` straight into the tool list (`directTools`) and the Lead and delegate reminder (`reminder`).
 
 ## Develop
 

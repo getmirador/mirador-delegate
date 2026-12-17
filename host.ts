@@ -20,11 +20,15 @@ interface RoleSpec {
   replyVerify: string;
   /** Its task may leave edits on disk however its turn ended. */
   edits: boolean;
-  /** The role's line; `share` is what the profile has it take while the agent leads, for a role with a "With Lead" setting. */
+  /** The role's line; `share` is what the profile has it take while the agent leads, for a role with a Takes setting. */
   guidance: (target: string, share?: LeadShare) => string;
+  /** What What happens says the role does on the agent's judgement, after its name. */
+  judged: string;
+  /** What What happens adds after "not set", for a role whose work then falls to the agent in a way worth saying. */
+  unset?: string;
 }
 
-/** What a role takes while the agent leads, as the profile chose in the role's "With Lead" setting. */
+/** What a role takes while the agent leads, as the profile chose in the role's Takes setting. */
 interface LeadShare {
   /** What goes to the role, as its line starts. */
   takes: string;
@@ -32,6 +36,8 @@ interface LeadShare {
   keeps?: string;
   /** The reminder's clause for the role, ending with it. */
   handOut: string;
+  /** What What happens says the role does, after its name, and what the agent keeps. */
+  described: string;
 }
 
 const ROLE_SPECS: Record<DelegateRole, RoleSpec> = {
@@ -50,6 +56,7 @@ const ROLE_SPECS: Record<DelegateRole, RoleSpec> = {
       share
         ? `  - role: "scout" (${target}) — ${share.takes}: send the question to a scout, several at once for independent questions. ${share.keeps} Check the paths it gives.`
         : `  - role: "scout" (${target}) — open-ended searches, and questions that take reading more than three files: send the question to a scout, several at once for independent questions. Read one to three files you already know of yourself. Check the paths it gives.`,
+    judged: "gets open-ended searches, and questions that take reading more than 3 files. The agent reads up to 3 files it already knows itself.",
   },
   implementer: {
     id: "implementer",
@@ -64,6 +71,8 @@ const ROLE_SPECS: Record<DelegateRole, RoleSpec> = {
     edits: true,
     guidance: (target, share) =>
       `  - role: "implementer" (${target}) — ${share ? share.takes : "edits across several files, or with tests to write or run"}, once you know what to change: name the files, the approach and the checks to run. One at a time in this folder (pass worktree: "own" to run another at once), and leave its files alone until it answers; then read its diff and run the checks. ${share ? share.keeps : "Make small edits, and edits to a file you already have open, yourself."}`,
+    judged: "gets edits across several files, or with tests to write or run. The agent makes small edits, and edits to a file it already has open, itself.",
+    unset: "so the agent makes every change itself",
   },
   reviewer: {
     id: "reviewer",
@@ -78,6 +87,7 @@ const ROLE_SPECS: Record<DelegateRole, RoleSpec> = {
     edits: false,
     guidance: (target, share) =>
       `  - role: "reviewer" (${target}) — ${share ? share.takes : "once before committing a change of more than a few lines, and before calling substantial work done"}.`,
+    judged: "looks at a change of more than a few lines before its commit, and at substantial work before it's called done.",
   },
   advisor: {
     id: "advisor",
@@ -91,6 +101,7 @@ const ROLE_SPECS: Record<DelegateRole, RoleSpec> = {
     replyVerify: "Weigh their reasoning against what you see in the code — adopt what holds up and push back on what does not.",
     edits: false,
     guidance: (target) => `  - role: "advisor" (${target}) — after a fix attempt fails without a clear cause, or before a design choice that is hard to undo.`,
+    judged: "is asked after a fix attempt fails without a clear cause, or before a design choice that is hard to undo.",
   },
 };
 
@@ -257,13 +268,20 @@ const LEAD_SHARES: Partial<Record<DelegateRole, { setting: string; fallback: str
         takes: "every question that takes reading more than three files",
         keeps: "Read one to three files you already know of yourself.",
         handOut: "searches that take reading more than three files to a scout",
+        described: "gets every question that takes reading more than 3 files. The agent reads up to 3 files it already knows itself.",
       },
       "beyond-1-file": {
         takes: "every lookup beyond one file you already know of",
         keeps: "Read only a file you already know of yourself.",
         handOut: "every lookup beyond one file to a scout",
+        described: "gets every lookup beyond 1 file. The agent reads only a file it already knows itself.",
       },
-      "broad-only": { takes: "open-ended searches across the codebase", keeps: "Do targeted lookups yourself.", handOut: "open-ended searches to a scout" },
+      "broad-only": {
+        takes: "open-ended searches across the codebase",
+        keeps: "Do targeted lookups yourself.",
+        handOut: "open-ended searches to a scout",
+        described: "gets only open-ended searches across the code. The agent does targeted lookups itself.",
+      },
     },
   },
   implementer: {
@@ -274,16 +292,19 @@ const LEAD_SHARES: Partial<Record<DelegateRole, { setting: string; fallback: str
         takes: "every change to two or more files, however small or mechanical",
         keeps: "Edit a single file yourself only for a few lines.",
         handOut: "every change to two or more files, however small or mechanical, to the implementer",
+        described: "gets every change to 2 or more files, however small. The agent edits a single file itself only for a few lines.",
       },
       "beyond-5-lines": {
         takes: "every change of more than five lines in total, in one file or several, however mechanical",
         keeps: "Make a change of up to five lines yourself.",
         handOut: "every change of more than five lines, however mechanical, to the implementer",
+        described: "gets every change of more than 5 lines. The agent makes changes of up to 5 lines itself.",
       },
       big: {
         takes: "changes to four or more files, or with tests to write",
         keeps: "Make smaller changes yourself.",
         handOut: "changes to four or more files, or with tests to write, to the implementer",
+        described: "gets changes to 4 or more files, or with tests to write. The agent makes smaller changes itself.",
       },
     },
   },
@@ -291,9 +312,17 @@ const LEAD_SHARES: Partial<Record<DelegateRole, { setting: string; fallback: str
     setting: "reviewer-lead",
     fallback: "every-commit",
     shares: {
-      "every-commit": { takes: "before every commit", handOut: "every diff to the reviewer before you commit" },
-      "beyond-20-lines": { takes: "before committing a change of more than twenty lines", handOut: "every diff of more than twenty lines to the reviewer before you commit" },
-      "work-done": { takes: "once before you call the work done, over all its commits", handOut: "the whole change to the reviewer before you call the work done" },
+      "every-commit": { takes: "before every commit", handOut: "every diff to the reviewer before you commit", described: "looks at every diff before its commit." },
+      "beyond-20-lines": {
+        takes: "before committing a change of more than twenty lines",
+        handOut: "every diff of more than twenty lines to the reviewer before you commit",
+        described: "looks at every diff of more than 20 lines before its commit.",
+      },
+      "work-done": {
+        takes: "once before you call the work done, over all its commits",
+        handOut: "the whole change to the reviewer before you call the work done",
+        described: "looks at the whole change once, before the work is called done.",
+      },
     },
   },
 };
@@ -309,6 +338,25 @@ function leadReminder(roles: DelegateRole[], profileSetting: (id: string) => str
   const handOut = roles.map((role) => leadShareOf(role, profileSetting)?.handOut ?? HANDED_OUT[role]);
   const ownEdits = roles.includes("implementer") ? ` ${leadShareOf("implementer", profileSetting)!.keeps}` : "";
   return `Delegate (lead and delegate): send ${handOut.join("; ")}.${ownEdits} Check what comes back before building on it.`;
+}
+
+/** What the agent will do with these settings, for Mirador's What happens box: how it works with the roles, then each role in turn. */
+export function describeSettings(profileSetting: (id: string) => string | null): string {
+  if (configuredRoles(profileSetting).length === 0) return "No role has a profile, so the agent does all the work itself unless you ask it to delegate to a profile.";
+  const leads = profileSetting("delegation") === LEAD_AND_DELEGATE;
+  const plan = leads
+    ? "The agent plans the work, hands it out by these rules, checks what comes back, and commits. A reminder of the rules goes with every message you send."
+    : "The agent decides when a role is worth it. Nothing is added to your messages.";
+  return [plan, "", ...DELEGATE_ROLES.map((role) => roleDescription(role, leads, profileSetting))].join("\n");
+}
+
+function roleDescription(role: DelegateRole, leads: boolean, profileSetting: (id: string) => string | null) {
+  const spec = ROLE_SPECS[role];
+  const { profile, model, effort } = readRoleConfig(role, profileSetting);
+  if (!profile) return `- **${spec.label}**: not set${spec.unset ? `, ${spec.unset}` : ""}.`;
+  const share = leads ? leadShareOf(role, profileSetting) : undefined;
+  const runsOn = [profile, model, effort ? `${effort} effort` : ""].filter(Boolean).join(" · ");
+  return `- **${spec.label}** (${runsOn}) ${share?.described ?? spec.judged}`;
 }
 
 const host: CanvasHost = {
@@ -429,6 +477,7 @@ const host: CanvasHost = {
       ...(leads && { reminder: leadReminder(roleIds, profileSetting) }),
     };
   },
+  describeSettings,
 };
 
 export default host;

@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import host, { REPLY_LIMIT, replyMessage, type DelegateRole } from "../host.ts";
+import { readFileSync } from "node:fs";
+import host, { DELEGATE_ROLES, describeSettings, REPLY_LIMIT, replyMessage, type DelegateRole } from "../host.ts";
 import type { CanvasActionContext, CanvasPluginStorage, CanvasToolContext, StartedConversation } from "../mirador/api.ts";
 
 const delegate = host.tools.delegate!;
@@ -318,7 +319,7 @@ describe("guidanceFor", () => {
     expect(host.guidanceFor!(settingsOf({ ...allRoles, delegation: "when-it-helps" }))!.reminder).toBeUndefined();
   });
 
-  test("while it leads, each role's line and its part of the reminder follow the profile's With Lead choice", () => {
+  test("while it leads, each role's line and its part of the reminder follow the profile's Takes choice", () => {
     const chosen = host.guidanceFor!(
       settingsOf({ ...allRoles, delegation: "lead", "scout-lead": "beyond-1-file", "implementer-lead": "beyond-5-lines", "reviewer-lead": "work-done" }),
     )!;
@@ -339,16 +340,85 @@ describe("guidanceFor", () => {
     );
   });
 
-  test("a With Lead value the plugin doesn't know reads as the role's default", () => {
+  test("a Takes value the plugin doesn't know reads as the role's default", () => {
     const unknown = host.guidanceFor!(settingsOf({ ...allRoles, delegation: "lead", "implementer-lead": "everything", "reviewer-lead": "" }))!;
     expect(unknown.reminder).toBe(host.guidanceFor!(settingsOf({ ...allRoles, delegation: "lead" }))!.reminder);
   });
 
-  test("with When it helps, the lines leave the sizes to the agent's judgement whatever With Lead says", () => {
+  test("with When it helps, the lines leave the sizes to the agent's judgement whatever Takes says", () => {
     const helping = host.guidanceFor!(settingsOf({ ...allRoles, "implementer-lead": "beyond-5-lines", "scout-lead": "beyond-1-file", "reviewer-lead": "work-done" }))!;
     expect(roleLine(helping, "scout")).toContain("— open-ended searches, and questions that take reading more than three files: send the question to a scout");
     expect(roleLine(helping, "implementer")).toContain("— edits across several files, or with tests to write or run, once you know what to change");
     expect(roleLine(helping, "implementer")).toEndWith("Make small edits, and edits to a file you already have open, yourself.");
     expect(roleLine(helping, "reviewer")).toEndWith("— once before committing a change of more than a few lines, and before calling substantial work done.");
+  });
+});
+
+describe("describeSettings", () => {
+  const roles = { "scout-profile": "worker", "scout-model": "haiku", "reviewer-profile": "Claude Personal", "advisor-profile": "Codex", "advisor-model": "gpt-5.4", "advisor-effort": "xhigh" };
+  const roleLines = (text: string) => text.split("\n").slice(2);
+
+  test("is Mirador's describeSettings hook, and says the agent works alone while no role is set, in either mode", () => {
+    expect(host.describeSettings).toBe(describeSettings);
+    expect(describeSettings(() => null)).toBe("No role has a profile, so the agent does all the work itself unless you ask it to delegate to a profile.");
+    expect(describeSettings(settingsOf({ delegation: "lead" }))).toBe("No role has a profile, so the agent does all the work itself unless you ask it to delegate to a profile.");
+  });
+
+  test("with When it helps, the agent judges, nothing goes with the user's messages, and each role says what it gets and where it runs", () => {
+    const text = describeSettings(settingsOf({ ...roles, "implementer-lead": "big" }));
+    expect(text.split("\n").slice(0, 2)).toEqual(["The agent decides when a role is worth it. Nothing is added to your messages.", ""]);
+    expect(roleLines(text)).toEqual([
+      "- **Scout** (worker · haiku) gets open-ended searches, and questions that take reading more than 3 files. The agent reads up to 3 files it already knows itself.",
+      "- **Implementer**: not set, so the agent makes every change itself.",
+      "- **Reviewer** (Claude Personal) looks at a change of more than a few lines before its commit, and at substantial work before it's called done.",
+      "- **Advisor** (Codex · gpt-5.4 · xhigh effort) is asked after a fix attempt fails without a clear cause, or before a design choice that is hard to undo.",
+    ]);
+  });
+
+  test("a role runs on its profile, with the model and effort it names: an empty one is the profile's own", () => {
+    const implementerLine = (settings: Record<string, string>) => roleLines(describeSettings(settingsOf(settings)))[1];
+    expect(implementerLine({ "implementer-profile": "worker", "implementer-model": "", "implementer-effort": "" })).toBe(
+      "- **Implementer** (worker) gets edits across several files, or with tests to write or run. The agent makes small edits, and edits to a file it already has open, itself.",
+    );
+    expect(implementerLine({ "implementer-profile": "worker", "implementer-effort": "high" })).toStartWith("- **Implementer** (worker · high effort) gets");
+    expect(implementerLine({ "implementer-profile": "worker", "implementer-model": "sonnet", "implementer-effort": "low" })).toStartWith("- **Implementer** (worker · sonnet · low effort) gets");
+    expect(implementerLine({ "scout-profile": "worker", "implementer-profile": "", "implementer-model": "sonnet" }), "a model without a profile runs nowhere").toBe("- **Implementer**: not set, so the agent makes every change itself.");
+  });
+
+  test("with Lead and delegate, the agent plans, a reminder goes with each message, and each role follows its Takes choice; the Advisor stays on judgement", () => {
+    const text = describeSettings(settingsOf({ ...roles, delegation: "lead", "implementer-profile": "worker", "implementer-lead": "beyond-5-lines", "reviewer-lead": "work-done" }));
+    expect(text.split("\n")[0]).toBe("The agent plans the work, hands it out by these rules, checks what comes back, and commits. A reminder of the rules goes with every message you send.");
+    expect(roleLines(text)).toEqual([
+      "- **Scout** (worker · haiku) gets every question that takes reading more than 3 files. The agent reads up to 3 files it already knows itself.",
+      "- **Implementer** (worker) gets every change of more than 5 lines. The agent makes changes of up to 5 lines itself.",
+      "- **Reviewer** (Claude Personal) looks at the whole change once, before the work is called done.",
+      "- **Advisor** (Codex · gpt-5.4 · xhigh effort) is asked after a fix attempt fails without a clear cause, or before a design choice that is hard to undo.",
+    ]);
+    expect(roleLines(describeSettings(settingsOf({ ...roles, delegation: "lead", "advisor-profile": "", "scout-lead": "unknown" })))).toEqual([
+      "- **Scout** (worker · haiku) gets every question that takes reading more than 3 files. The agent reads up to 3 files it already knows itself.",
+      "- **Implementer**: not set, so the agent makes every change itself.",
+      "- **Reviewer** (Claude Personal) looks at every diff before its commit.",
+      "- **Advisor**: not set.",
+    ]);
+  });
+
+  test("every Takes choice in plugin.json says something of its own, and shows only under Lead and delegate", () => {
+    const manifest = JSON.parse(readFileSync(new URL("../plugin.json", import.meta.url), "utf8")) as {
+      profileSettings: { id: string; label: string; shownWhen?: unknown; choices: unknown }[];
+    };
+    const takes = manifest.profileSettings.filter(({ id }) => id.endsWith("-lead"));
+    expect(takes.map(({ id }) => id)).toEqual(["scout-lead", "implementer-lead", "reviewer-lead"]);
+    for (const setting of takes) {
+      expect(setting.label).toBe("Takes");
+      expect(setting.shownWhen).toEqual({ setting: "delegation", is: "lead" });
+      const role = setting.id.replace(/-lead$/, "") as DelegateRole;
+      expect(DELEGATE_ROLES).toContain(role);
+      const lines = (setting.choices as { value: string }[]).map(({ value }) =>
+        roleLines(describeSettings(settingsOf({ [`${role}-profile`]: "worker", delegation: "lead", [setting.id]: value }))).find((line) => line.includes(`**${role[0]!.toUpperCase()}${role.slice(1)}**`)),
+      );
+      expect(lines.every(Boolean), `every ${setting.id} choice describes the role`).toBe(true);
+      expect(new Set(lines).size).toBe(lines.length);
+    }
+    expect(manifest.profileSettings[0]).toMatchObject({ id: "delegation", display: "segmented" });
   });
 });

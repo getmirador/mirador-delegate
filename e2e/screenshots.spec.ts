@@ -78,8 +78,11 @@ test("screenshots of delegate at work", async ({ page }) => {
   await helpers().openProfileTab(dialog, "Plugins");
   const row = await helpers().openPluginRow(dialog, "Delegate");
   await row.getByLabel("Profile Scout · Profile").selectOption({ label: workerName });
-  const settingRow = row.locator('[data-group="scout"]');
-  await takeScreenshot(page, "delegate-to-setting", await clipAround(settingRow, settingRow, 10, 12));
+  const delegation = row.locator(".plugin-field", { has: page.getByRole("radiogroup", { name: "Profile Delegation" }) });
+  await expect(row.getByRole("region", { name: "What happens" })).toContainText(`Scout (${workerName})`);
+  const scout = row.locator('[data-group="scout"]');
+  await scout.scrollIntoViewIfNeeded();
+  await takeScreenshot(page, "delegate-to-setting", await clipAround(delegation, scout, 10, 12));
   await dialog.getByRole("button", { name: "Save" }).click();
   await expect(dialog.locator(".saved")).toHaveText("Saved");
   await dialog.getByRole("button", { name: "Close" }).click();
