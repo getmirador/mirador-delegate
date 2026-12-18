@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
-import host, { DELEGATE_ROLES, describeSettings, REPLY_LIMIT, replyMessage, type DelegateRole } from "../host.ts";
+import host, { DELEGATE_ROLES, describeSettings, MAX_TRACKED, REPLY_LIMIT, replyMessage, type DelegateRole } from "../host.ts";
 import type { CanvasActionContext, CanvasPluginStorage, CanvasToolContext, StartedConversation } from "../mirador/api.ts";
 
 const delegate = host.tools.delegate!;
@@ -246,10 +246,87 @@ describe("replyMessage", () => {
     );
   });
 
-  test("a long reply is cut with a pointer to the conversation", () => {
+  test("a long reply is cut with a pointer to delegate_reply", () => {
     const long = replyMessage(local, { text: "x".repeat(REPLY_LIMIT + 10), ended: "finished" });
     expect(long).toStartWith("The task delegated to Local (conversation c2) finished. Treat it as leads to check");
-    expect(long).toEndWith(`${"x".repeat(10)}\n\n[Cut at ${REPLY_LIMIT} characters; conversation c2 has the whole reply.]`);
+    expect(long).toEndWith(`${"x".repeat(10)}\n\n[Cut at ${REPLY_LIMIT} characters; delegate_reply with conversation c2 returns the whole reply.]`);
+  });
+});
+
+describe("delegate_reply", () => {
+  const delegateReply = host.tools.delegate_reply!;
+  const readReply = (input: { conversation?: string }, context: CanvasToolContext) => Promise.resolve().then(() => delegateReply.run(input, context));
+
+  test("loads on demand, and both kinds of guidance name it", () => {
+    expect(delegateReply.onDemand).toBe(true);
+    const named = "delegate_reply (through use_tool) returns a reply again, by its conversation id, once it has left your context, e.g. after compaction; without an id it lists the replies kept for this conversation.";
+    expect(host.guidance?.instructions).toEndWith(named);
+    expect(host.guidanceFor!(settingsOf({ "scout-profile": "Local" }))!.instructions!.split("\n")[0]).toEndWith(named);
+  });
+
+  test("returns a reply cut in its message whole, by its conversation id, across a restart", async () => {
+    const storage = memoryStorage();
+    const { contextOf, prompts } = contexts({ "advisor-profile": "Codex" }, storage);
+    await delegate.run({ role: "advisor", title: "lock design", task: "Compare locks." }, contextOf("c1"));
+    const long = `${"x".repeat(REPLY_LIMIT)}the end`;
+    await host.replied!({ id: "c2", profile: "Codex" }, { text: long, ended: "finished" }, contextOf("c1"));
+    expect(prompts[0]!.text).not.toContain("the end");
+
+    const restarted = contexts({}, storage);
+    expect(await readReply({ conversation: " c2 " }, restarted.contextOf("c1"))).toBe(`Advisor "lock design" (conversation c2, on Codex) finished. Its agent's whole last message:\n\n${long}`);
+  });
+
+  test("without an id lists this conversation's replies newest first, and another conversation's stay out of its reach", async () => {
+    const { contextOf } = contexts({ "scout-profile": "Local" });
+    expect(await readReply({}, contextOf("c1"))).toBe("No reply is kept for this conversation.");
+    await delegate.run({ role: "scout", title: "find auth", task: "Find auth." }, contextOf("c1"));
+    await delegate.run({ role: "scout", title: "find tests", task: "Find tests." }, contextOf("c1"));
+    await delegate.run({ role: "scout", title: "elsewhere", task: "Look elsewhere." }, contextOf("c9"));
+    await host.replied!({ id: "c2", profile: "Local" }, { text: "host/auth.ts:12", ended: "finished" }, contextOf("c1"));
+    await host.replied!({ id: "c3", profile: "Local" }, { text: "tests/", ended: "stopped" }, contextOf("c1"));
+    await host.replied!({ id: "c4", profile: "Local" }, { text: "Not yours.", ended: "finished" }, contextOf("c9"));
+
+    const list = [
+      "The replies kept for this conversation, newest first:",
+      '- Scout "find tests" (conversation c3, on Local) stopped. 6 characters.',
+      '- Scout "find auth" (conversation c2, on Local) finished. 15 characters.',
+    ].join("\n");
+    expect(await readReply({}, contextOf("c1"))).toBe(list);
+    await expect(readReply({ conversation: "c4" }, contextOf("c1"))).rejects.toThrow(`No reply of conversation c4 is kept for this conversation. ${list}`);
+    expect(await readReply({ conversation: "c4" }, contextOf("c9"))).toEndWith("whole last message:\n\nNot yours.");
+    await expect(readReply({ conversation: " c8 " }, contextOf("c9")), "the error names the id trimmed").rejects.toThrow(/^No reply of conversation c8 is kept for this conversation\. The replies kept/);
+    expect(await readReply({ conversation: "  " }, contextOf("c1")), "a blank id lists").toBe(list);
+  });
+
+  test("a reply from a worktree of its own keeps where its work is", async () => {
+    const { contextOf } = contexts({ "implementer-profile": "Claude Local" });
+    await delegate.run({ role: "implementer", title: "second fix", worktree: "own", task: "Fix it." }, contextOf("c1"));
+    await host.replied!({ id: "c2", profile: "Claude Local", worktree: { folder: "/worktrees/c2", branch: "mirador/c2" } }, { text: "Done.", ended: "finished" }, contextOf("c1"));
+    expect(await readReply({ conversation: "c2" }, contextOf("c1"))).toBe(
+      'Implementer "second fix" (conversation c2, on Claude Local) finished. Its work is in worktree /worktrees/c2 on branch mirador/c2. Its agent\'s whole last message:\n\nDone.',
+    );
+  });
+
+  test("without storage the reply still comes, and nothing is kept", async () => {
+    const prompts: string[] = [];
+    const bare = { conversationId: "c1", profileSetting: () => null, prompt: async (text: string) => void prompts.push(text) } as unknown as CanvasToolContext & CanvasActionContext;
+    await host.replied!({ id: "c2", profile: "Local" }, { text: "Done.", ended: "finished" }, bare);
+    expect(prompts).toHaveLength(1);
+    expect(await readReply({}, bare)).toBe("No reply is kept for this conversation.");
+    await expect(readReply({ conversation: "c2" }, bare)).rejects.toThrow("No reply of conversation c2 is kept for this conversation.");
+  });
+
+  test("a reply without words keeps nothing, and only the newest replies stay", async () => {
+    const storage = memoryStorage();
+    const { contextOf } = contexts({}, storage);
+    await host.replied!({ id: "silent", profile: "Local" }, { text: null, ended: "failed" }, contextOf("c1"));
+    expect(storage.get("kept-replies")).toBeUndefined();
+
+    const ids = Array.from({ length: MAX_TRACKED + 1 }, (_, n) => `r${n}`);
+    for (const id of ids) await host.replied!({ id, profile: "Local" }, { text: `Reply ${id}.`, ended: "finished" }, contextOf("c1"));
+    expect(storage.get("kept-replies")).toEqual(ids.slice(1));
+    expect(storage.get("reply:r0")).toBeUndefined();
+    expect((await readReply({}, contextOf("c1"))).split("\n").at(-1)).toBe("- The task delegated to Local (conversation r1) finished. 9 characters.");
   });
 });
 

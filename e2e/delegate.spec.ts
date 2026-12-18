@@ -86,6 +86,19 @@ test("delegate supports ad-hoc tasks, configured Scout, Implementer, Reviewer an
     await expect(badge).toHaveText("idle");
   });
 
+  await test.step("delegate_reply returns a reply again by its conversation id, and lists only the replies of the conversation that delegated them", async () => {
+    const readReply = (conversation: string, input: Record<string, unknown>) => helpers().callCanvasTool(host, conversation, "use_tool", { tool: "delegate_reply", input });
+    const heading = `The task "${task}" delegated to ${workerName}`;
+    const again = await readReply(conversationId, { conversation: delegatedId });
+    expect(again).toMatch(new RegExp(`^${escaped(heading)}`));
+    expect(again).toContain(`(conversation ${delegatedId}) finished.`);
+    expect(again).toContain("Its agent's whole last message:\n\nFound 3 callers.");
+    const kept = await readReply(conversationId, {});
+    expect(kept).toMatch(/^The replies kept for this conversation, newest first:\n/);
+    expect(kept).toMatch(new RegExp(`\\(conversation ${delegatedId}\\) finished\\. \\d+ characters\\.`));
+    expect(await readReply(delegatedId, {})).toBe("No reply is kept for this conversation.");
+  });
+
   await test.step("invalid profile and nested delegation return clear errors", async () => {
     const error = await delegate(conversationId, { profile: "nope", task });
     expect(error).toMatch(/^There is no profile named nope; the profiles are .*\.$/);
