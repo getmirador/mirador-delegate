@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
-import host, { DELEGATE_ROLES, describeSettings, MAX_TRACKED, REPLY_LIMIT, replyMessage, type DelegateRole } from "../host.ts";
+import host, { DELEGATE_ROLES, describeSettings, formatClockTime, formatDuration, MAX_TRACKED, replyMessage, type DelegateRole } from "../host.ts";
 import type { CanvasActionContext, CanvasPluginStorage, CanvasToolContext, StartedConversation } from "../mirador/api.ts";
 
 const delegate = host.tools.delegate!;
@@ -52,12 +52,15 @@ function contexts(settings: Record<string, string | null> = {}, storage = memory
   return { contextOf, started, prompts, storage };
 }
 
-test("ad-hoc delegation starts a conversation on the named profile and passes its reply back, named by the task's first line", async () => {
+const AT_END_WITH_DURATION = /at \d\d:\d\d \(took \d+s\)/;
+const AT_END = /at \d\d:\d\d/;
+
+test("ad-hoc delegation starts a conversation on the named profile, posts a short end notice, and keeps the full reply for delegate_reply", async () => {
   const { contextOf, started, prompts, storage } = contexts();
   const answer = await delegate.run({ profile: "pi radiance", task: "Summarise build.log\nKeep it short." }, contextOf("c1"));
 
   expect(answer).toBe(
-    "Started conversation c2 on Pi Radiance. Its reply comes as your next message; don't do the task yourself meanwhile: carry on with other work, or end your turn.",
+    "Started conversation c2 on Pi Radiance. When it ends, a short notice arrives as your next message and you read its reply with delegate_reply; don't do the task yourself meanwhile: carry on with other work, or end your turn.",
   );
   expect(started).toHaveLength(1);
   expect(started[0]!.prompt).toStartWith("Summarise build.log\nKeep it short.\n\n---\n");
@@ -66,12 +69,12 @@ test("ad-hoc delegation starts a conversation on the named profile and passes it
   expect(prompts).toEqual([]);
 
   await host.replied!({ id: "c2", profile: "Pi Radiance" }, { text: "Two tests fail on a timeout.", ended: "finished" }, contextOf("c1"));
-  expect(prompts).toEqual([
-    {
-      conversationId: "c1",
-      text: 'The task "Summarise build.log" delegated to Pi Radiance (conversation c2) finished. Treat it as leads to check, not as verified. Its agent\'s last message:\n\nTwo tests fail on a timeout.',
-    },
-  ]);
+  expect(prompts).toHaveLength(1);
+  expect(prompts[0]!.conversationId).toBe("c1");
+  expect(prompts[0]!.text).toMatch(
+    /^The task "Summarise build\.log" delegated to Pi Radiance \(conversation c2\) finished at \d\d:\d\d \(took \d+s\)\. Treat it as leads to check, not as verified\. Call delegate_reply with conversation c2 to read its reply \(28 characters\)\.$/,
+  );
+  expect(prompts[0]!.text).not.toContain("Two tests fail on a timeout.");
   expect(storage.get("delegated")).toBeUndefined();
 });
 
@@ -84,22 +87,20 @@ test("a profile that isn't there reaches the agent as Mirador's error", async ()
 
 test("each role resolves its own profile, model, effort, title prefix and prompt framing, and its reply names the task across a restart", async () => {
   const storage = memoryStorage();
-  const { contextOf, started, prompts } = contexts(
-    {
-      "scout-profile": "Local DeepSeek",
-      "scout-model": "deepseek-v3",
-      "implementer-profile": "Claude Local",
-      "implementer-model": "sonnet",
-      "implementer-effort": "high",
-      "reviewer-profile": "Claude Personal",
-      "reviewer-model": "opus",
-      "reviewer-effort": "high",
-      "advisor-profile": "Codex",
-      "advisor-model": "gpt-5.4",
-      "advisor-effort": "xhigh",
-    },
-    storage,
-  );
+  const roleSettings = {
+    "scout-profile": "Local DeepSeek",
+    "scout-model": "deepseek-v3",
+    "implementer-profile": "Claude Local",
+    "implementer-model": "sonnet",
+    "implementer-effort": "high",
+    "reviewer-profile": "Claude Personal",
+    "reviewer-model": "opus",
+    "reviewer-effort": "high",
+    "advisor-profile": "Codex",
+    "advisor-model": "gpt-5.4",
+    "advisor-effort": "xhigh",
+  };
+  const { contextOf, started, prompts } = contexts(roleSettings, storage);
 
   const scoutOut = await delegate.run({ role: "scout", title: "find auth middleware", task: "Locate every auth middleware." }, contextOf("c1"));
   expect(scoutOut).toStartWith("Started scout conversation c2 on Local DeepSeek.");
@@ -127,7 +128,7 @@ test("each role resolves its own profile, model, effort, title prefix and prompt
   expect(started[3]).toMatchObject({ profile: "Codex", model: "gpt-5.4", effort: "xhigh", title: "Advisor: Compare lock strategies" });
   expect(started[3]!.prompt).toContain("second opinion as an advisor");
 
-  const restarted = contexts({}, storage);
+  const restarted = contexts(roleSettings, storage);
   await host.replied!(
     { id: "c2", profile: "Local DeepSeek" },
     { text: "Found auth in host/auth.ts:12.", ended: "finished", ranOn: { model: { id: "deepseek-v3", name: "DeepSeek V3" }, effort: null } },
@@ -149,11 +150,12 @@ test("each role resolves its own profile, model, effort, title prefix and prompt
     restarted.contextOf("c1"),
   );
 
-  expect(restarted.prompts.map(({ text }) => text)).toEqual([
-    'Scout "find auth middleware" (conversation c2, on Local DeepSeek (DeepSeek V3)) finished. Treat paths and claims as leads to check, not as verified. Its agent\'s last message:\n\nFound auth in host/auth.ts:12.',
-    'Implementer "null check in auth" (conversation c3, on Claude Local (Sonnet 5.5, high effort)) finished. Read its diff (git diff) and run the checks yourself before building on it or calling the work done. Its agent\'s last message:\n\nChanged host/auth.ts; bun test passes.',
-    'Reviewer "auth refactor" (conversation c4, on Claude Personal (Opus 5.5, high effort)) finished. Verify each finding against the code before changing anything, and address real bugs before finishing. Its agent\'s last message:\n\nBlocking: missing null check at host/auth.ts:44.',
-    'Advisor "Compare lock strategies" (conversation c5, on Codex (GPT-5.4, xhigh effort)) finished. Weigh their reasoning against what you see in the code — adopt what holds up and push back on what does not. Its agent\'s last message:\n\nUse a single queue instead of a mutex.',
+  const normalizeWhen = (text: string) => text.replace(AT_END_WITH_DURATION, "at HH:MM (took Ns)");
+  expect(restarted.prompts.map(({ text }) => normalizeWhen(text))).toEqual([
+    'Scout "find auth middleware" (conversation c2, on Local DeepSeek (DeepSeek V3)) finished at HH:MM (took Ns). Treat paths and claims as leads to check, not as verified. Call delegate_reply with conversation c2 to read its reply (30 characters).',
+    'Implementer "null check in auth" (conversation c3, on Claude Local (Sonnet 5.5, high effort)) finished at HH:MM (took Ns). Read its diff (git diff) and run the checks yourself before building on it or calling the work done. Call delegate_reply with conversation c3 to read its reply (38 characters).',
+    'Reviewer "auth refactor" (conversation c4, on Claude Personal (Opus 5.5, high effort)) finished at HH:MM (took Ns). Verify each finding against the code before changing anything, and address real bugs before finishing. Call delegate_reply with conversation c4 to read its reply (48 characters).',
+    'Advisor "Compare lock strategies" (conversation c5, on Codex (GPT-5.4, xhigh effort)) finished at HH:MM (took Ns). Weigh their reasoning against what you see in the code — adopt what holds up and push back on what does not. Call delegate_reply with conversation c5 to read its reply (38 characters).',
   ]);
   expect(prompts).toEqual([]);
   expect(storage.get("delegated")).toBeUndefined();
@@ -164,29 +166,29 @@ test("a task in a worktree of its own says where it runs and where its work is; 
   const { contextOf, prompts } = contexts({ "implementer-profile": "Claude Local" }, memoryStorage(), caller);
 
   const own = await delegate.run({ role: "implementer", title: "second fix", worktree: "own", task: "Fix the flaky test." }, contextOf("c1"));
-  expect(own).toStartWith("Started implementer conversation c2 on Claude Local in worktree /worktrees/c2 on branch mirador/c2. Its reply comes");
+  expect(own).toStartWith("Started implementer conversation c2 on Claude Local in worktree /worktrees/c2 on branch mirador/c2. When it ends");
   const beside = await delegate.run({ role: "implementer", title: "first fix", task: "Fix the typo." }, contextOf("c1"));
-  expect(beside).toStartWith("Started implementer conversation c3 on Claude Local. Its reply comes");
+  expect(beside).toStartWith("Started implementer conversation c3 on Claude Local. When it ends");
 
   await host.replied!({ id: "c2", profile: "Claude Local", worktree: { folder: "/worktrees/c2", branch: "mirador/c2" } }, { text: "Done.", ended: "finished" }, contextOf("c1"));
   await host.replied!({ id: "c3", profile: "Claude Local", worktree: caller }, { text: "Done.", ended: "finished" }, contextOf("c1"));
-  expect(prompts.map(({ text }) => text.split(" Read its diff")[0])).toEqual([
-    'Implementer "second fix" (conversation c2, on Claude Local) finished. Its work is in worktree /worktrees/c2 on branch mirador/c2.',
-    'Implementer "first fix" (conversation c3, on Claude Local) finished.',
+  expect(prompts.map(({ text }) => text.split(" Read its diff")[0]!.replace(AT_END_WITH_DURATION, "at HH:MM (took Ns)"))).toEqual([
+    'Implementer "second fix" (conversation c2, on Claude Local) finished at HH:MM (took Ns). Its work is in worktree /worktrees/c2 on branch mirador/c2.',
+    'Implementer "first fix" (conversation c3, on Claude Local) finished at HH:MM (took Ns).',
   ]);
 });
 
-test("a reply to a conversation Delegate 0.5 started still finds its role", async () => {
+test("a reply to a conversation Delegate 0.5 started still finds its role, and omits duration when no start time was kept", async () => {
   const storage = memoryStorage();
   storage.set("started-roles", { c7: "advisor", c8: "scout" });
   const { contextOf, prompts } = contexts({}, storage);
 
   await host.replied!({ id: "c7", profile: "Codex" }, { text: "Use a queue.", ended: "finished" }, contextOf("c1"));
-  expect(prompts[0]!.text).toStartWith("Advisor (conversation c7, on Codex) finished. Weigh their reasoning");
+  expect(prompts[0]!.text).toMatch(/^Advisor \(conversation c7, on Codex\) finished at \d\d:\d\d\. Weigh their reasoning/);
   expect(storage.get("started-roles")).toEqual({ c8: "scout" });
 
   await host.replied!({ id: "c8", profile: "Local" }, { text: "host/auth.ts:12", ended: "finished" }, contextOf("c1"));
-  expect(prompts[1]!.text).toStartWith("Scout (conversation c8, on Local) finished.");
+  expect(prompts[1]!.text).toMatch(/^Scout \(conversation c8, on Local\) finished at \d\d:\d\d\./);
   expect(storage.get("started-roles")).toBeUndefined();
 });
 
@@ -222,34 +224,65 @@ test("an unconfigured role throws an error naming the role and any roles that ar
   await expect(delegate.run({ task: "Search" }, partial.contextOf("c1"))).rejects.toThrow("Or pass role: reviewer | advisor.");
 });
 
+describe("time and duration formatting", () => {
+  test("formatClockTime formats local 24-hour HH:MM with leading zeros", () => {
+    expect(formatClockTime(new Date(2026, 11, 19, 0, 5, 0))).toBe("00:05");
+    expect(formatClockTime(new Date(2026, 11, 19, 14, 3, 59))).toBe("14:03");
+  });
+
+  test("formatDuration rounds seconds and uses compact s / m / h units", () => {
+    expect(formatDuration(-500)).toBe("0s");
+    expect(formatDuration(0)).toBe("0s");
+    expect(formatDuration(42_000)).toBe("42s");
+    expect(formatDuration(59_400)).toBe("59s");
+    expect(formatDuration(59_600)).toBe("1m");
+    expect(formatDuration(60_000)).toBe("1m");
+    expect(formatDuration(72_000)).toBe("1m 12s");
+    expect(formatDuration(3_600_000)).toBe("1h");
+    expect(formatDuration(3_720_000)).toBe("1h 2m");
+  });
+});
+
 describe("replyMessage", () => {
   const local: StartedConversation = { id: "c2", profile: "Local" };
+  const endedAt = new Date(2026, 11, 19, 14, 3, 0);
+  const startedAt = endedAt.getTime() - 42_000;
 
   test("an editing task that stopped, failed or said nothing says its edits may already be on disk; a read-only role doesn't", () => {
-    expect(replyMessage(local, { text: null, ended: "failed" })).toBe(
-      "The task delegated to Local (conversation c2) failed. Its edits may already be on disk: check git status and git diff before sending the task again. Its agent said nothing in words.",
+    expect(replyMessage(local, { text: null, ended: "failed" }, { startedAt }, { endedAt })).toBe(
+      "The task delegated to Local (conversation c2) failed at 14:03 (took 42s). Its edits may already be on disk: check git status and git diff before sending the task again. Its agent said nothing in words.",
     );
-    expect(replyMessage(local, { text: "Half done.", ended: "stopped" }, { role: "implementer", label: "fix" })).toStartWith(
-      'Implementer "fix" (conversation c2, on Local) stopped. Its edits may already be on disk: check git status and git diff before sending the task again. Read its diff',
+    expect(replyMessage(local, { text: "   ", ended: "finished" }, { role: "implementer", startedAt }, { endedAt })).toBe(
+      "Implementer (conversation c2, on Local) finished at 14:03 (took 42s). Its edits may already be on disk: check git status and git diff before sending the task again. Its agent said nothing in words.",
+    );
+    expect(replyMessage(local, { text: "Half done.", ended: "stopped" }, { role: "implementer", label: "fix", startedAt }, { endedAt, kept: true })).toBe(
+      'Implementer "fix" (conversation c2, on Local) stopped at 14:03 (took 42s). Its edits may already be on disk: check git status and git diff before sending the task again. Read its diff (git diff) and run the checks yourself before building on it or calling the work done. Call delegate_reply with conversation c2 to read its reply (10 characters).',
     );
     expect(replyMessage(local, { text: null, ended: "finished" }, { role: "implementer" })).toContain("Its edits may already be on disk");
     expect(replyMessage(local, { text: "All done.", ended: "finished" }, { role: "implementer" })).not.toContain("Its edits may already be on disk");
     expect(
-      replyMessage({ id: "c2", profile: "Codex" }, { text: null, ended: "stopped", ranOn: { model: { id: "gpt", name: "GPT-5.4" }, effort: "high" } }, { role: "advisor" }),
-    ).toBe("Advisor (conversation c2, on Codex (GPT-5.4, high effort)) stopped. Its agent said nothing in words.");
+      replyMessage({ id: "c2", profile: "Codex" }, { text: null, ended: "stopped", ranOn: { model: { id: "gpt", name: "GPT-5.4" }, effort: "high" } }, { role: "advisor" }, { endedAt }),
+    ).toBe("Advisor (conversation c2, on Codex (GPT-5.4, high effort)) stopped at 14:03. Its agent said nothing in words.");
   });
 
   test("an editing task in its own worktree says to look there", () => {
     const inWorktree: StartedConversation = { id: "c2", profile: "Local", worktree: { folder: "/worktrees/c2", branch: "mirador/c2" } };
-    expect(replyMessage(inWorktree, { text: null, ended: "failed" }, { role: "implementer", ownWorktree: true })).toBe(
-      "Implementer (conversation c2, on Local) failed. Its work is in worktree /worktrees/c2 on branch mirador/c2. Its edits may already be on disk: check git status and git diff in its worktree before sending the task again. Its agent said nothing in words.",
+    expect(replyMessage(inWorktree, { text: null, ended: "failed" }, { role: "implementer", ownWorktree: true, startedAt }, { endedAt })).toBe(
+      "Implementer (conversation c2, on Local) failed at 14:03 (took 42s). Its work is in worktree /worktrees/c2 on branch mirador/c2. Its edits may already be on disk: check git status and git diff in its worktree before sending the task again. Its agent said nothing in words.",
     );
   });
 
-  test("a long reply is cut with a pointer to delegate_reply", () => {
-    const long = replyMessage(local, { text: "x".repeat(REPLY_LIMIT + 10), ended: "finished" });
-    expect(long).toStartWith("The task delegated to Local (conversation c2) finished. Treat it as leads to check");
-    expect(long).toEndWith(`${"x".repeat(10)}\n\n[Cut at ${REPLY_LIMIT} characters; delegate_reply with conversation c2 returns the whole reply.]`);
+  test("omits duration if the clock jumped backwards, formats character counts, and defaults kept to false so callers never emit a dead pointer", () => {
+    expect(replyMessage(local, { text: "x", ended: "finished" }, { startedAt: endedAt.getTime() + 5_000 }, { endedAt, kept: true })).toBe(
+      "The task delegated to Local (conversation c2) finished at 14:03. Treat it as leads to check, not as verified. Call delegate_reply with conversation c2 to read its reply (1 character).",
+    );
+    const huge = "x".repeat(25_000);
+    expect(replyMessage(local, { text: huge, ended: "finished" }, { startedAt }, { endedAt, kept: true })).toBe(
+      "The task delegated to Local (conversation c2) finished at 14:03 (took 42s). Treat it as leads to check, not as verified. Call delegate_reply with conversation c2 to read its reply (25,000 characters).",
+    );
+    expect(replyMessage(local, { text: huge, ended: "finished" }, { startedAt }, { endedAt })).toBe(
+      `The task delegated to Local (conversation c2) finished at 14:03 (took 42s). Treat it as leads to check, not as verified. Its agent's last message:\n\n${huge}`,
+    );
   });
 });
 
@@ -257,23 +290,59 @@ describe("delegate_reply", () => {
   const delegateReply = host.tools.delegate_reply!;
   const readReply = (input: { conversation?: string }, context: CanvasToolContext) => Promise.resolve().then(() => delegateReply.run(input, context));
 
-  test("loads on demand, and both kinds of guidance name it", () => {
+  test("loads on demand for ad-hoc chats, goes straight into directTools with roles, and combined guidance has no contradictory use_tool wording", () => {
     expect(delegateReply.onDemand).toBe(true);
-    const named = "delegate_reply (through use_tool) returns a reply again, by its conversation id, once it has left your context, e.g. after compaction; without an id it lists the replies kept for this conversation.";
-    expect(host.guidance?.instructions).toEndWith(named);
-    expect(host.guidanceFor!(settingsOf({ "scout-profile": "Local" }))!.instructions!.split("\n")[0]).toEndWith(named);
+    const withRoles = host.guidanceFor!(settingsOf({ "scout-profile": "Local" }))!;
+    expect(withRoles.directTools).toEqual(["delegate", "delegate_reply"]);
+    const combined = [withRoles.instructions, host.guidance?.instructions].join("\n");
+    expect(combined).toContain("call delegate_reply with its conversation id to read the full reply");
+    expect(combined).not.toContain("through use_tool");
   });
 
-  test("returns a reply cut in its message whole, by its conversation id, across a restart", async () => {
+  test("keeps a long reply whole across a restart without cutting it or pasting it into the notice, and includes verification guidance", async () => {
     const storage = memoryStorage();
     const { contextOf, prompts } = contexts({ "advisor-profile": "Codex" }, storage);
     await delegate.run({ role: "advisor", title: "lock design", task: "Compare locks." }, contextOf("c1"));
-    const long = `${"x".repeat(REPLY_LIMIT)}the end`;
+    const long = `${"x".repeat(25_000)}the end`;
     await host.replied!({ id: "c2", profile: "Codex" }, { text: long, ended: "finished" }, contextOf("c1"));
+    expect(prompts[0]!.text).toMatch(
+      /^Advisor "lock design" \(conversation c2, on Codex\) finished at \d\d:\d\d \(took \d+s\)\. Weigh their reasoning.*Call delegate_reply with conversation c2 to read its reply \(25,007 characters\)\.$/,
+    );
     expect(prompts[0]!.text).not.toContain("the end");
 
     const restarted = contexts({}, storage);
-    expect(await readReply({ conversation: " c2 " }, restarted.contextOf("c1"))).toBe(`Advisor "lock design" (conversation c2, on Codex) finished. Its agent's whole last message:\n\n${long}`);
+    const full = await readReply({ conversation: " c2 " }, restarted.contextOf("c1"));
+    expect(full).toMatch(
+      /^Advisor "lock design" \(conversation c2, on Codex\) finished at \d\d:\d\d \(took \d+s\)\. Weigh their reasoning against what you see in the code — adopt what holds up and push back on what does not\. Its agent's whole last message:\n\n/,
+    );
+    expect(full).toEndWith(long);
+  });
+
+  test("still reads legacy 0.8 kept replies that have no stored verify field", async () => {
+    const storage = memoryStorage();
+    storage.set("kept-replies", ["c2"]);
+    storage.set("reply:c2", { caller: "c1", heading: 'Scout "old" (conversation c2, on Local) finished.', text: "Legacy text." });
+    const { contextOf } = contexts({}, storage);
+    expect(await readReply({ conversation: "c2" }, contextOf("c1"))).toBe('Scout "old" (conversation c2, on Local) finished. Its agent\'s whole last message:\n\nLegacy text.');
+  });
+
+  test("ignores invalid startedAt values in stored delegated entries by omitting duration", async () => {
+    const storage = memoryStorage();
+    storage.set("delegated", {
+      badStr: { role: "scout", startedAt: "123" },
+      badNan: { role: "scout", startedAt: Number.NaN },
+      badZero: { role: "scout", startedAt: 0 },
+      badNeg: { role: "scout", startedAt: -500 },
+    });
+    const { contextOf, prompts } = contexts({ "scout-profile": "Local" }, storage);
+    for (const id of ["badStr", "badNan", "badZero", "badNeg"]) {
+      await host.replied!({ id, profile: "Local" }, { text: "ok", ended: "finished" }, contextOf("c1"));
+    }
+    expect(prompts).toHaveLength(4);
+    for (const { text } of prompts) {
+      expect(text).toMatch(/finished at \d\d:\d\d\. Treat paths/);
+      expect(text).not.toContain("took ");
+    }
   });
 
   test("without an id lists this conversation's replies newest first, and another conversation's stay out of its reach", async () => {
@@ -286,12 +355,15 @@ describe("delegate_reply", () => {
     await host.replied!({ id: "c3", profile: "Local" }, { text: "tests/", ended: "stopped" }, contextOf("c1"));
     await host.replied!({ id: "c4", profile: "Local" }, { text: "Not yours.", ended: "finished" }, contextOf("c9"));
 
-    const list = [
-      "The replies kept for this conversation, newest first:",
-      '- Scout "find tests" (conversation c3, on Local) stopped. 6 characters.',
-      '- Scout "find auth" (conversation c2, on Local) finished. 15 characters.',
-    ].join("\n");
-    expect(await readReply({}, contextOf("c1"))).toBe(list);
+    const list = await readReply({}, contextOf("c1"));
+    const normalizeWhen = (text: string) => text.replaceAll(/at \d\d:\d\d \(took \d+s\)/g, "at HH:MM (took Ns)");
+    expect(normalizeWhen(list)).toBe(
+      [
+        "The replies kept for this conversation, newest first:",
+        '- Scout "find tests" (conversation c3, on Local) stopped at HH:MM (took Ns). 6 characters.',
+        '- Scout "find auth" (conversation c2, on Local) finished at HH:MM (took Ns). 15 characters.',
+      ].join("\n"),
+    );
     await expect(readReply({ conversation: "c4" }, contextOf("c1"))).rejects.toThrow(`No reply of conversation c4 is kept for this conversation. ${list}`);
     expect(await readReply({ conversation: "c4" }, contextOf("c9"))).toEndWith("whole last message:\n\nNot yours.");
     await expect(readReply({ conversation: " c8 " }, contextOf("c9")), "the error names the id trimmed").rejects.toThrow(/^No reply of conversation c8 is kept for this conversation\. The replies kept/);
@@ -302,31 +374,57 @@ describe("delegate_reply", () => {
     const { contextOf } = contexts({ "implementer-profile": "Claude Local" });
     await delegate.run({ role: "implementer", title: "second fix", worktree: "own", task: "Fix it." }, contextOf("c1"));
     await host.replied!({ id: "c2", profile: "Claude Local", worktree: { folder: "/worktrees/c2", branch: "mirador/c2" } }, { text: "Done.", ended: "finished" }, contextOf("c1"));
-    expect(await readReply({ conversation: "c2" }, contextOf("c1"))).toBe(
-      'Implementer "second fix" (conversation c2, on Claude Local) finished. Its work is in worktree /worktrees/c2 on branch mirador/c2. Its agent\'s whole last message:\n\nDone.',
+    expect(await readReply({ conversation: "c2" }, contextOf("c1"))).toMatch(
+      /^Implementer "second fix" \(conversation c2, on Claude Local\) finished at \d\d:\d\d \(took \d+s\)\. Its work is in worktree \/worktrees\/c2 on branch mirador\/c2\. Read its diff \(git diff\) and run the checks yourself before building on it or calling the work done\. Its agent's whole last message:\n\nDone\.$/,
     );
   });
 
-  test("without storage the reply still comes, and nothing is kept", async () => {
+  test("without storage or when storage.set throws, the reply falls back to inline so nothing is lost", async () => {
     const prompts: string[] = [];
     const bare = { conversationId: "c1", profileSetting: () => null, prompt: async (text: string) => void prompts.push(text) } as unknown as CanvasToolContext & CanvasActionContext;
     await host.replied!({ id: "c2", profile: "Local" }, { text: "Done.", ended: "finished" }, bare);
     expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toMatch(AT_END);
+    expect(prompts[0]).toEndWith("Its agent's last message:\n\nDone.");
     expect(await readReply({}, bare)).toBe("No reply is kept for this conversation.");
     await expect(readReply({ conversation: "c2" }, bare)).rejects.toThrow("No reply of conversation c2 is kept for this conversation.");
+
+    const failingStorage: CanvasPluginStorage = {
+      get: () => undefined,
+      set: () => {
+        throw new Error("disk full");
+      },
+    };
+    const failing = contexts({}, failingStorage);
+    await host.replied!({ id: "c3", profile: "Local" }, { text: "Saved inline.", ended: "finished" }, failing.contextOf("c1"));
+    expect(failing.prompts).toHaveLength(1);
+    expect(failing.prompts[0]!.text).toEndWith("Its agent's last message:\n\nSaved inline.");
   });
 
-  test("a reply without words keeps nothing, and only the newest replies stay", async () => {
+  test("a reply without words keeps nothing, and eviction drops already-read replies before unread ones", async () => {
     const storage = memoryStorage();
     const { contextOf } = contexts({}, storage);
     await host.replied!({ id: "silent", profile: "Local" }, { text: null, ended: "failed" }, contextOf("c1"));
+    await host.replied!({ id: "blank", profile: "Local" }, { text: "   ", ended: "finished" }, contextOf("c1"));
     expect(storage.get("kept-replies")).toBeUndefined();
 
-    const ids = Array.from({ length: MAX_TRACKED + 1 }, (_, n) => `r${n}`);
-    for (const id of ids) await host.replied!({ id, profile: "Local" }, { text: `Reply ${id}.`, ended: "finished" }, contextOf("c1"));
-    expect(storage.get("kept-replies")).toEqual(ids.slice(1));
-    expect(storage.get("reply:r0")).toBeUndefined();
-    expect((await readReply({}, contextOf("c1"))).split("\n").at(-1)).toBe("- The task delegated to Local (conversation r1) finished. 9 characters.");
+    // Keep an unread reply first, then one that gets read, then fill past MAX_TRACKED.
+    await host.replied!({ id: "unread-0", profile: "Local" }, { text: "Still unread.", ended: "finished" }, contextOf("c1"));
+    await host.replied!({ id: "read-1", profile: "Local" }, { text: "Already read.", ended: "finished" }, contextOf("c1"));
+    expect(await readReply({ conversation: "read-1" }, contextOf("c1"))).toEndWith("Already read.");
+
+    for (let n = 2; n <= MAX_TRACKED; n++) {
+      await host.replied!({ id: `r${n}`, profile: "Local" }, { text: `Reply r${n}.`, ended: "finished" }, contextOf("c1"));
+    }
+    expect(storage.get("reply:read-1"), "oldest read reply evicted first").toBeUndefined();
+    expect(await readReply({ conversation: "unread-0" }, contextOf("c1")), "unread reply survives").toEndWith("Still unread.");
+
+    // Once every entry is unread (unread-0 was just read above, so push one more to evict it, then verify FIFO on all-unread).
+    await host.replied!({ id: "overflow-read", profile: "Local" }, { text: "Evicts unread-0 now that it was read.", ended: "finished" }, contextOf("c1"));
+    expect(storage.get("reply:unread-0")).toBeUndefined();
+    await host.replied!({ id: "overflow-fifo", profile: "Local" }, { text: "Evicts oldest unread r2.", ended: "finished" }, contextOf("c1"));
+    expect(storage.get("reply:r2")).toBeUndefined();
+    expect((storage.get("kept-replies") as string[]).length).toBe(MAX_TRACKED);
   });
 });
 
@@ -364,7 +462,7 @@ describe("guidanceFor", () => {
     expect(scoutOnly.instructions).toContain('role: "scout" (Claude Qwen 27b)');
     for (const role of ["implementer", "reviewer", "advisor"]) expect(scoutOnly.instructions).not.toContain(`role: "${role}"`);
     expect(scoutOnly.often).toBe("- delegate: the roles set up for this profile, without being asked: broad reading to a scout.");
-    expect(scoutOnly.directTools).toEqual(["delegate"]);
+    expect(scoutOnly.directTools).toEqual(["delegate", "delegate_reply"]);
     expect(scoutOnly.reminder).toBeUndefined();
 
     const all = host.guidanceFor!(settingsOf(allRoles))!;

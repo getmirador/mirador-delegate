@@ -89,7 +89,7 @@ test("screenshots of delegate at work", async ({ page }) => {
 
   await helpers().callCanvasTool(host, conversationId, "use_tool", { tool: "delegate", input: { task } });
   const fromDelegate = page.locator(".timeline-entry:visible", { has: page.locator(".author", { hasText: "From Delegate" }) });
-  await expect(fromDelegate).toContainText("Three tests fail");
+  await expect(fromDelegate).toContainText("Call delegate_reply");
   await expect(page.locator(".chat-header:visible .badge")).toHaveText("idle", { timeout: 60_000 });
   await page.getByRole("button", { name: "Dismiss" }).click();
   await tidyForScreenshot(page);

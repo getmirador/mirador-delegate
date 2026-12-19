@@ -1,8 +1,5 @@
 import type { CanvasHost, CanvasPluginStorage, ConversationReply, ProfileGuidance, RanOn, StartedConversation } from "./mirador/api.ts";
 
-/** Past this, the agent gets the start of the reply, and delegate_reply gives it the whole. */
-export const REPLY_LIMIT = 8000;
-
 /** In the order a piece of work goes through them: read, change, review; and a second opinion when stuck. */
 export const DELEGATE_ROLES = ["scout", "implementer", "reviewer", "advisor"] as const;
 export type DelegateRole = (typeof DELEGATE_ROLES)[number];
@@ -108,11 +105,12 @@ const ROLE_SPECS: Record<DelegateRole, RoleSpec> = {
 const GENERAL_FOOTER =
   "\n\n---\nAn agent in another conversation delegated this task to you. End with a short, plain answer: your last message goes back to it.";
 
-/** What the plugin keeps of each conversation it started until its reply comes, so the reply says which task it was, across restarts. */
+/** What the plugin keeps of each conversation it started until its reply comes, so the reply says which task it was and how long it took, across restarts. */
 interface Delegated {
   role?: DelegateRole;
   label?: string;
   ownWorktree?: true;
+  startedAt?: number;
 }
 
 const DELEGATED_KEY = "delegated";
@@ -135,10 +133,34 @@ const isDelegateRole = (value: unknown): value is DelegateRole => typeof value =
 
 const isSameProfile = (name: string, other: string | null) => other !== null && name.trim().toLowerCase() === other.trim().toLowerCase();
 
-function cappedReply(text: string, conversationId: string) {
-  if (text.length <= REPLY_LIMIT) return text;
-  return `${text.slice(0, REPLY_LIMIT)}\n\n[Cut at ${REPLY_LIMIT} characters; delegate_reply with conversation ${conversationId} returns the whole reply.]`;
+const pad2 = (value: number) => String(value).padStart(2, "0");
+
+/** Local 24-hour clock time (HH:MM) for when a delegated conversation ended. */
+export function formatClockTime(at: Date) {
+  return `${pad2(at.getHours())}:${pad2(at.getMinutes())}`;
 }
+
+/** Rounded wall-clock duration, e.g. "42s", "1m 12s", "2h 5m". */
+export function formatDuration(ms: number) {
+  const totalSeconds = Math.max(0, Math.round(ms / 1000));
+  if (totalSeconds < 60) return `${totalSeconds}s`;
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  if (hours > 0) return minutes > 0 ? `${hours}h ${minutes}m` : `${hours}h`;
+  return seconds > 0 ? `${minutes}m ${seconds}s` : `${minutes}m`;
+}
+
+const characterCount = (length: number) => `${length.toLocaleString("en-US")} ${length === 1 ? "character" : "characters"}`;
+
+function endedWhen(endedAt: Date | undefined, startedAt: number | undefined) {
+  if (!endedAt) return "";
+  const clock = formatClockTime(endedAt);
+  if (startedAt === undefined || endedAt.getTime() < startedAt) return ` at ${clock}`;
+  return ` at ${clock} (took ${formatDuration(endedAt.getTime() - startedAt)})`;
+}
+
+const nonEmptyText = (text: string | null) => (text !== null && text.trim() ? text : null);
 
 function formatRanOn(profile: string, ranOn?: RanOn) {
   if (!ranOn) return profile;
@@ -177,8 +199,18 @@ function readDelegated(storage: CanvasPluginStorage): Record<string, Delegated> 
   return Object.fromEntries(
     Object.entries(raw).flatMap(([id, value]) => {
       if (!value || typeof value !== "object") return [];
-      const { role, label, ownWorktree } = value as Record<string, unknown>;
-      return [[id, { ...(isDelegateRole(role) && { role }), ...(typeof label === "string" && { label }), ...(ownWorktree === true && { ownWorktree: true as const }) }]];
+      const { role, label, ownWorktree, startedAt } = value as Record<string, unknown>;
+      return [
+        [
+          id,
+          {
+            ...(isDelegateRole(role) && { role }),
+            ...(typeof label === "string" && { label }),
+            ...(ownWorktree === true && { ownWorktree: true as const }),
+            ...(typeof startedAt === "number" && Number.isFinite(startedAt) && startedAt > 0 && { startedAt }),
+          },
+        ],
+      ];
     }),
   );
 }
@@ -214,11 +246,13 @@ function takeDelegated(storage: CanvasPluginStorage | undefined, conversationId:
   return role ? { role } : {};
 }
 
-/** A reply with words, whole, for delegate_reply to give the conversation that delegated it once it has left that agent's context. */
+/** A reply with words, whole, for delegate_reply to give the conversation that delegated it. */
 interface KeptReply {
   caller: string;
   heading: string;
+  verify?: string;
   text: string;
+  read?: true;
 }
 
 /** The ids of the conversations whose replies are kept, oldest first; each reply sits under a key of its own. */
@@ -233,15 +267,28 @@ function keptReplyIds(storage: CanvasPluginStorage): string[] {
 function readKeptReply(storage: CanvasPluginStorage, conversationId: string): KeptReply | undefined {
   const raw = storage.get(keptReplyKey(conversationId));
   if (!raw || typeof raw !== "object") return undefined;
-  const { caller, heading, text } = raw as Record<string, unknown>;
-  return typeof caller === "string" && typeof heading === "string" && typeof text === "string" ? { caller, heading, text } : undefined;
+  const { caller, heading, verify, text, read } = raw as Record<string, unknown>;
+  if (typeof caller !== "string" || typeof heading !== "string" || typeof text !== "string") return undefined;
+  return {
+    caller,
+    heading,
+    ...(typeof verify === "string" && { verify }),
+    text,
+    ...(read === true && { read: true as const }),
+  };
 }
 
+/** Keeps the reply, evicting already-read replies first when past MAX_TRACKED so unread notices keep their text. */
 function keepReply(storage: CanvasPluginStorage, conversationId: string, reply: KeptReply) {
   const ids = [...keptReplyIds(storage).filter((id) => id !== conversationId), conversationId];
-  ids.slice(0, -MAX_TRACKED).forEach((dropped) => storage.set(keptReplyKey(dropped), undefined));
   storage.set(keptReplyKey(conversationId), reply);
-  storage.set(KEPT_REPLIES_KEY, ids.slice(-MAX_TRACKED));
+  while (ids.length > MAX_TRACKED) {
+    const oldestRead = ids.findIndex((id, index) => index < ids.length - 1 && readKeptReply(storage, id)?.read === true);
+    const dropIndex = oldestRead !== -1 ? oldestRead : 0;
+    const [dropped] = ids.splice(dropIndex, 1);
+    storage.set(keptReplyKey(dropped!), undefined);
+  }
+  storage.set(KEPT_REPLIES_KEY, ids);
 }
 
 /** Newest first: the replies kept for the conversation that delegated them, and for no other. */
@@ -257,12 +304,22 @@ function repliesKeptFor(storage: CanvasPluginStorage | undefined, caller: string
 
 function listOfKeptReplies(kept: ReturnType<typeof repliesKeptFor>) {
   if (kept.length === 0) return "No reply is kept for this conversation.";
-  return ["The replies kept for this conversation, newest first:", ...kept.map(({ heading, text }) => `- ${heading} ${text.length} characters.`)].join("\n");
+  return ["The replies kept for this conversation, newest first:", ...kept.map(({ heading, text }) => `- ${heading} ${characterCount(text.length)}.`)].join("\n");
 }
 
 function keptReplyOf(storage: CanvasPluginStorage | undefined, caller: string, conversationId: string) {
   const reply = storage && readKeptReply(storage, conversationId);
-  if (reply?.caller === caller) return `${reply.heading} Its agent's whole last message:\n\n${reply.text}`;
+  if (storage && reply?.caller === caller) {
+    if (!reply.read) {
+      try {
+        storage.set(keptReplyKey(conversationId), { ...reply, read: true });
+      } catch {
+        // Marking as read only helps eviction order; never block returning the reply.
+      }
+    }
+    const verify = reply.verify ? ` ${reply.verify}` : "";
+    return `${reply.heading}${verify} Its agent's whole last message:\n\n${reply.text}`;
+  }
   const kept = repliesKeptFor(storage, caller);
   const missing = `No reply of conversation ${conversationId} is kept for this conversation.`;
   throw new Error(kept.length > 0 ? `${missing} ${listOfKeptReplies(kept)}` : missing);
@@ -280,10 +337,13 @@ function readRoleConfig(role: DelegateRole, profileSetting: (id: string) => stri
 
 const worktreeOf = (started: StartedConversation, delegated: Delegated) => (delegated.ownWorktree && started.worktree ? started.worktree : undefined);
 
-function replyHeading(started: StartedConversation, { ended, ranOn }: ConversationReply, { role, label }: Delegated) {
+function replyHeading(started: StartedConversation, { ended, ranOn }: ConversationReply, { role, label, startedAt }: Delegated, endedAt?: Date) {
   const who = formatRanOn(started.profile, ranOn);
   const named = label ? ` "${label}"` : "";
-  return role ? `${ROLE_SPECS[role].label}${named} (conversation ${started.id}, on ${who}) ${ended}.` : `The task${named} delegated to ${who} (conversation ${started.id}) ${ended}.`;
+  const when = endedWhen(endedAt, startedAt);
+  return role
+    ? `${ROLE_SPECS[role].label}${named} (conversation ${started.id}, on ${who}) ${ended}${when}.`
+    : `The task${named} delegated to ${who} (conversation ${started.id}) ${ended}${when}.`;
 }
 
 function whereItsWorkIs(started: StartedConversation, delegated: Delegated) {
@@ -291,17 +351,29 @@ function whereItsWorkIs(started: StartedConversation, delegated: Delegated) {
   return worktree ? ` Its work is in worktree ${worktree.folder} on branch ${worktree.branch}.` : "";
 }
 
-export function replyMessage(started: StartedConversation, reply: ConversationReply, delegated: Delegated = {}) {
-  const { text, ended } = reply;
+const verifyOf = (role: DelegateRole | undefined) => (role ? ROLE_SPECS[role].replyVerify : "Treat it as leads to check, not as verified.");
+
+export interface ReplyMessageOptions {
+  /** Whether the full reply was kept in storage for delegate_reply (false by default, so callers can't emit a pointer to nothing). */
+  kept?: boolean;
+  /** When the delegated conversation ended. */
+  endedAt?: Date;
+}
+
+export function replyMessage(started: StartedConversation, reply: ConversationReply, delegated: Delegated = {}, options: ReplyMessageOptions = {}) {
+  const text = nonEmptyText(reply.text);
+  const { ended } = reply;
   const { role } = delegated;
-  const heading = replyHeading(started, reply, delegated);
+  const { kept = false, endedAt } = options;
+  const heading = replyHeading(started, reply, delegated, endedAt);
   const worktree = worktreeOf(started, delegated);
   const where = whereItsWorkIs(started, delegated);
   const mayHaveEdited = (role ? ROLE_SPECS[role].edits : true) && (ended !== "finished" || text === null);
   const checkFirst = mayHaveEdited ? ` Its edits may already be on disk: check git status and git diff${worktree ? " in its worktree" : ""} before sending the task again.` : "";
-  const verify = role ? ROLE_SPECS[role].replyVerify : "Treat it as leads to check, not as verified.";
+  const verify = verifyOf(role);
   if (text === null) return `${heading}${where}${checkFirst} Its agent said nothing in words.`;
-  return `${heading}${where}${checkFirst} ${verify} Its agent's last message:\n\n${cappedReply(text, started.id)}`;
+  if (!kept) return `${heading}${where}${checkFirst} ${verify} Its agent's last message:\n\n${text}`;
+  return `${heading}${where}${checkFirst} ${verify} Call delegate_reply with conversation ${started.id} to read its reply (${characterCount(text.length)}).`;
 }
 
 function configuredRoles(profileSetting: (id: string) => string | null) {
@@ -441,7 +513,7 @@ const host: CanvasHost = {
     delegate: {
       onDemand: true,
       description:
-        "Hand a self-contained task to a new conversation on a configured role (scout, implementer, reviewer, advisor) or another Mirador profile in this workspace. Returns at once; that conversation's final reply arrives as your next message, so don't do the task yourself meanwhile. The task must stand on its own: the other agent sees nothing of this conversation, though it shares the working folder.",
+        "Hand a self-contained task to a new conversation on a configured role (scout, implementer, reviewer, advisor) or another Mirador profile in this workspace. Returns at once; when that conversation ends, a short notice arrives as your next message and you read its full reply with delegate_reply, so don't do the task yourself meanwhile. The task must stand on its own: the other agent sees nothing of this conversation, though it shares the working folder.",
       input: {
         type: "object",
         properties: {
@@ -514,25 +586,30 @@ const host: CanvasHost = {
           ...(effort && { effort }),
           ...(worktree && { worktree }),
         });
-        const delegated: Delegated = { ...(role && { role }), label: labelOf(role, givenTitle, task), ...(worktree === "own" && { ownWorktree: true as const }) };
+        const delegated: Delegated = {
+          ...(role && { role }),
+          label: labelOf(role, givenTitle, task),
+          ...(worktree === "own" && { ownWorktree: true as const }),
+          startedAt: Date.now(),
+        };
         rememberDelegated(context.storage, started.id, delegated);
         const what = role ? `${role} conversation` : "conversation";
         const where = worktreeOf(started, delegated);
         const inWorktree = where ? ` in worktree ${where.folder} on branch ${where.branch}` : "";
-        return `Started ${what} ${started.id} on ${started.profile}${inWorktree}. Its reply comes as your next message; don't do the task yourself meanwhile: carry on with other work, or end your turn.`;
+        return `Started ${what} ${started.id} on ${started.profile}${inWorktree}. When it ends, a short notice arrives as your next message and you read its reply with delegate_reply; don't do the task yourself meanwhile: carry on with other work, or end your turn.`;
       },
     },
     delegate_reply: {
       onDemand: true,
       description:
-        "The whole last message of a conversation this one delegated to, by the conversation id its reply named, for when that reply has left your context (e.g. after compaction) or came cut. Without an id, lists the replies kept for this conversation, newest first.",
+        "Read the full last message of a conversation this one delegated to, by the conversation id its end notice named (and again later if it leaves your context, e.g. after compaction). Without an id, lists the replies kept for this conversation, newest first.",
       input: {
         type: "object",
         properties: {
           conversation: {
             type: "string",
             minLength: 1,
-            description: 'The id the reply named, as in "(conversation c5, on …)". Leave out to list the replies kept for this conversation.',
+            description: 'The id the end notice named, as in "(conversation c5, on …)". Leave out to list the replies kept for this conversation.',
           },
         },
       },
@@ -544,16 +621,24 @@ const host: CanvasHost = {
     },
   },
   async replied(started, reply, context) {
+    const endedAt = new Date();
     const delegated = takeDelegated(context.storage, started.id);
-    if (context.storage && reply.text !== null) {
-      const heading = `${replyHeading(started, reply, delegated)}${whereItsWorkIs(started, delegated)}`;
-      keepReply(context.storage, started.id, { caller: context.conversationId, heading, text: reply.text });
+    const text = nonEmptyText(reply.text);
+    let kept = false;
+    if (context.storage && text !== null) {
+      const heading = `${replyHeading(started, reply, delegated, endedAt)}${whereItsWorkIs(started, delegated)}`;
+      try {
+        keepReply(context.storage, started.id, { caller: context.conversationId, heading, verify: verifyOf(delegated.role), text });
+        kept = true;
+      } catch {
+        // Storage write failed; fall back to inlining the reply so nothing is lost.
+      }
     }
-    await context.prompt(replyMessage(started, reply, delegated));
+    await context.prompt(replyMessage(started, reply, delegated, { kept, endedAt }));
   },
   guidance: {
     instructions:
-      "- delegate: hand a self-contained task to a new conversation on one of the roles set up for this profile, or, when the user asks, on another profile they name. Its reply arrives as your next message; check what it says against the code. delegate_reply (through use_tool) returns a reply again, by its conversation id, once it has left your context, e.g. after compaction; without an id it lists the replies kept for this conversation.",
+      "- delegate: hand a self-contained task to a new conversation on one of the roles set up for this profile, or, when the user asks, on another profile they name. When it ends, a short notice arrives as your next message; call delegate_reply with its conversation id to read the full reply (and again if it leaves your context, e.g. after compaction), or without an id to list kept replies. Check what it says against the code.",
     summary: "hand a self-contained task to a new conversation on another profile or model; when the user asks to delegate.",
   },
   guidanceFor(profileSetting): ProfileGuidance | null {
@@ -569,12 +654,12 @@ const host: CanvasHost = {
       : [];
     return {
       instructions: [
-        "- delegate: the user set up these roles for you to hand work to, so use them without asking, in place of any built-in subagent tool such as Claude Code's Agent or Task tool, even where general instructions advise against spawning agents. A delegated task runs in a new conversation that sees nothing of this one, though it works in the same folder: pass role, a short title, and a task that stands on its own; leave out profile, model and effort unless the user names them. Its reply comes as your next message, so don't do the task yourself meanwhile: do other work or end your turn. delegate_reply (through use_tool) returns a reply again, by its conversation id, once it has left your context, e.g. after compaction; without an id it lists the replies kept for this conversation.",
+        "- delegate: the user set up these roles for you to hand work to, so use them without asking, in place of any built-in subagent tool such as Claude Code's Agent or Task tool, even where general instructions advise against spawning agents. A delegated task runs in a new conversation that sees nothing of this one, though it works in the same folder: pass role, a short title, and a task that stands on its own; leave out profile, model and effort unless the user names them. When it ends, a short notice arrives as your next message; call delegate_reply with its conversation id to read the full reply (and again if it leaves your context, e.g. after compaction), or without an id to list kept replies. Don't do the task yourself meanwhile: do other work or end your turn.",
         ...lines,
         ...leadLine,
       ].join("\n"),
       often: `- delegate: the roles set up for this profile, without being asked: ${roleIds.map((role) => HANDED_OUT[role]).join(", ")}.`,
-      directTools: ["delegate"],
+      directTools: ["delegate", "delegate_reply"],
       ...(leads && { reminder: leadReminder(roleIds, profileSetting) }),
     };
   },

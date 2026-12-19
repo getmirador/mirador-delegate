@@ -43,8 +43,10 @@ const LEAD_REMINDER =
 const segment = (group: Locator, label: string) => group.locator("label", { hasText: label });
 
 const escaped = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-/** The heading of a role's reply: the role, the task's label, the conversation, and what it ran on. */
-const roleReply = (role: string, label: string, ranOn: string) => new RegExp(`${role} "${escaped(label)}" \\(conversation [0-9a-f-]+, on ${escaped(ranOn)}\\) finished\\.`);
+const ENDED_WHEN = "at \\d\\d:\\d\\d \\(took \\d+(?:s|m(?: \\d+s)?|h(?: \\d+m)?)\\)";
+/** The heading of a role's reply: the role, the task's label, the conversation, what it ran on, and when it ended. */
+const roleReply = (role: string, label: string, ranOn: string) => new RegExp(`${role} "${escaped(label)}" \\(conversation [0-9a-f-]+, on ${escaped(ranOn)}\\) finished ${ENDED_WHEN}\\.`);
+const startedIdOf = (result: string) => result.match(/^Started (?:[a-z]+ )?conversation ([0-9a-f-]+) on/m)![1]!;
 
 test("delegate supports ad-hoc tasks, configured Scout, Implementer, Reviewer and Advisor roles with profile and conversation overrides, and Fixed rules", async ({ page }) => {
   await page.setViewportSize({ width: 1200, height: 850 });
@@ -62,18 +64,21 @@ test("delegate supports ad-hoc tasks, configured Scout, Implementer, Reviewer an
     helpers().callCanvasTool(host, conversation, "use_tool", { tool: "delegate", input });
   let delegatedId = "";
 
-  await test.step("ad-hoc delegation returns at once, nests in the sidebar, and steers replies into a running turn", async () => {
+  await test.step("ad-hoc delegation returns at once, nests in the sidebar, sends an end notice without inlining the reply, and steers notices into a running turn", async () => {
     const started = await delegate(conversationId, { profile: workerName, task });
     expect(started).toMatch(/^Started conversation [0-9a-f-]+ on worker\./m);
-    delegatedId = started.match(/^Started conversation ([0-9a-f-]+) on/m)![1]!;
+    delegatedId = startedIdOf(started);
     await expect(page.locator(`.sidebar li[data-reorder-id="${conversationId}"]`).getByRole("button", { name: "1 delegated" })).toBeVisible();
 
-    const heading = new RegExp(`The task "${escaped(task)}" delegated to ${workerName}.*? \\(conversation ${delegatedId}\\) finished\\.`);
+    const heading = new RegExp(`The task "${escaped(task)}" delegated to ${workerName}.*? \\(conversation ${delegatedId}\\) finished ${ENDED_WHEN}\\.`);
     await expect.poll(agentSaw).toMatch(heading);
     const delivered = agentSaw().slice(agentSaw().search(heading));
-    expect(delivered).toContain("Its agent's last message:\n\nFound 3 callers.");
+    expect(delivered).toMatch(new RegExp(`Call delegate_reply with conversation ${delegatedId} to read its reply \\([\\d,]+ characters?\\)\\.`));
+    expect(delivered).not.toContain("Its agent's last message:");
     const fromDelegate = page.locator(".timeline-entry:visible", { has: page.locator(".author", { hasText: "From Delegate" }) });
     await expect(fromDelegate).toContainText(`The task "${task}" delegated to ${workerName}`);
+    await expect(fromDelegate).toContainText(`Call delegate_reply with conversation ${delegatedId} to read its reply`);
+    await expect(fromDelegate).not.toContainText("Its agent's last message:");
     await expect(page).toHaveTitle("Mirador");
 
     const badge = page.locator(".chat-header:visible .badge");
@@ -86,16 +91,16 @@ test("delegate supports ad-hoc tasks, configured Scout, Implementer, Reviewer an
     await expect(badge).toHaveText("idle");
   });
 
-  await test.step("delegate_reply returns a reply again by its conversation id, and lists only the replies of the conversation that delegated them", async () => {
+  await test.step("delegate_reply returns the full reply by its conversation id, and lists only the replies of the conversation that delegated them", async () => {
     const readReply = (conversation: string, input: Record<string, unknown>) => helpers().callCanvasTool(host, conversation, "use_tool", { tool: "delegate_reply", input });
     const heading = `The task "${task}" delegated to ${workerName}`;
     const again = await readReply(conversationId, { conversation: delegatedId });
     expect(again).toMatch(new RegExp(`^${escaped(heading)}`));
-    expect(again).toContain(`(conversation ${delegatedId}) finished.`);
+    expect(again).toMatch(new RegExp(`\\(conversation ${delegatedId}\\) finished ${ENDED_WHEN}\\.`));
     expect(again).toContain("Its agent's whole last message:\n\nFound 3 callers.");
     const kept = await readReply(conversationId, {});
     expect(kept).toMatch(/^The replies kept for this conversation, newest first:\n/);
-    expect(kept).toMatch(new RegExp(`\\(conversation ${delegatedId}\\) finished\\. \\d+ characters\\.`));
+    expect(kept).toMatch(new RegExp(`\\(conversation ${delegatedId}\\) finished ${ENDED_WHEN}\\. [\\d,]+ characters?\\.`));
     expect(await readReply(delegatedId, {})).toBe("No reply is kept for this conversation.");
   });
 
@@ -107,7 +112,9 @@ test("delegate supports ad-hoc tasks, configured Scout, Implementer, Reviewer an
     const unset = await delegate(conversationId, { role: "advisor", task });
     expect(unset).toContain("No profile is set for Advisor in Delegate");
     expect(await delegate(conversationId, { role: "implementer", task })).toContain("No profile is set for Implementer in Delegate");
-    expect(await helpers().canvasToolNames(host, conversationId)).not.toContain("delegate");
+    const tools = await helpers().canvasToolNames(host, conversationId);
+    expect(tools).not.toContain("delegate");
+    expect(tools).not.toContain("delegate_reply");
   });
 
   await test.step("configuring the roles in Profiles supports model, effort, and this-profile choices, says what happens, and puts delegate straight into the tool list", async () => {
@@ -158,28 +165,38 @@ test("delegate supports ad-hoc tasks, configured Scout, Implementer, Reviewer an
     await expect(dialog.locator(".saved")).toHaveText("Saved");
     await expect(row.locator(".plugin-summary")).toHaveText("Delegation: Agent decides · Scout, Implementer, Reviewer, and Advisor");
     await dialog.getByRole("button", { name: "Close" }).click();
-    await expect.poll(() => helpers().canvasToolNames(host, conversationId)).toContain("delegate");
+    await expect.poll(() => helpers().canvasToolNames(host, conversationId)).toEqual(expect.arrayContaining(["delegate", "delegate_reply"]));
   });
 
-  await test.step("each role runs on its configured profile, model, and effort, and its reply names the task", async () => {
+  await test.step("each role runs on its configured profile, model, and effort, sends an end notice, and returns its full reply through direct delegate_reply", async () => {
     const direct = (input: Record<string, unknown>) => helpers().callCanvasTool(host, conversationId, "delegate", input);
-    expect(await direct({ role: "scout", title: "find callers", task: "CHOICES" })).toMatch(/^Started scout conversation [0-9a-f-]+ on worker\./);
+    const directReply = (conversation: string) => helpers().callCanvasTool(host, conversationId, "delegate_reply", { conversation });
+
+    const scoutStarted = await direct({ role: "scout", title: "find callers", task: "CHOICES" });
+    expect(scoutStarted).toMatch(/^Started scout conversation [0-9a-f-]+ on worker\./);
+    const scoutId = startedIdOf(scoutStarted);
     await expect.poll(agentSaw).toMatch(roleReply("Scout", "find callers", `${workerName} (Haiku)`));
-    await expect.poll(agentSaw).toContain("On model haiku, ");
+    expect(agentSaw()).toContain(`Call delegate_reply with conversation ${scoutId} to read its reply`);
+    expect(await directReply(scoutId)).toContain("On model haiku, ");
 
-    expect(await direct({ role: "implementer", title: "add a guard", task: "SAY Added the guard." })).toMatch(/^Started implementer conversation [0-9a-f-]+ on worker\./);
-    await expect.poll(agentSaw).toMatch(/Implementer "add a guard" \(conversation [0-9a-f-]+, on worker.*?\) finished\. Read its diff/);
+    const implementerStarted = await direct({ role: "implementer", title: "add a guard", task: "SAY Added the guard." });
+    expect(implementerStarted).toMatch(/^Started implementer conversation [0-9a-f-]+ on worker\./);
+    const implementerId = startedIdOf(implementerStarted);
+    await expect.poll(agentSaw).toMatch(new RegExp(`Implementer "add a guard" \\(conversation ${implementerId}, on worker.*?\\) finished ${ENDED_WHEN}\\. Read its diff`));
     expect(agentSaw()).toContain("An agent in another conversation handed you this implementation task.");
+    expect(await directReply(implementerId)).toContain("Added the guard.");
 
-    expect(await delegate(conversationId, { role: "reviewer", title: "check diff", task: "CHOICES" })).toMatch(
-      new RegExp(`^Started reviewer conversation [0-9a-f-]+ on ${delegatorName}\\.`),
-    );
+    const reviewerStarted = await delegate(conversationId, { role: "reviewer", title: "check diff", task: "CHOICES" });
+    expect(reviewerStarted).toMatch(new RegExp(`^Started reviewer conversation [0-9a-f-]+ on ${delegatorName}\\.`));
+    const reviewerId = startedIdOf(reviewerStarted);
     await expect.poll(agentSaw).toMatch(roleReply("Reviewer", "check diff", `${delegatorName} (Opus, low effort)`));
-    await expect.poll(agentSaw).toContain("On model opus, mode default, effort low.");
+    expect(await directReply(reviewerId)).toContain("On model opus, mode default, effort low.");
 
-    expect(await delegate(conversationId, { role: "advisor", title: "lock design", task: "CHOICES" })).toMatch(/^Started advisor conversation [0-9a-f-]+ on worker\./);
+    const advisorStarted = await delegate(conversationId, { role: "advisor", title: "lock design", task: "CHOICES" });
+    expect(advisorStarted).toMatch(/^Started advisor conversation [0-9a-f-]+ on worker\./);
+    const advisorId = startedIdOf(advisorStarted);
     await expect.poll(agentSaw).toMatch(roleReply("Advisor", "lock design", `${workerName} (Opus, high effort)`));
-    await expect.poll(agentSaw).toContain("On model opus, mode default, effort high.");
+    expect(await directReply(advisorId)).toContain("On model opus, mode default, effort high.");
   });
 
   await test.step("overriding a role or Delegation in the conversation settings Delegate side panel applies immediately, shows in What happens, and resets cleanly", async () => {

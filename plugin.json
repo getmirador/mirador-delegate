@@ -2,7 +2,7 @@
   "name": "delegate",
   "title": "Delegate",
   "icon": "icon.svg",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "api": 38,
   "tellsCaller": true,
   "tagline": "Delegate scouting, implementation, code review and advice to specialized profiles and models.",
