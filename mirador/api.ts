@@ -1,6 +1,6 @@
 /**
- * Mirador's canvas plugin API, version 38, as this plugin uses it. Mirador doesn't publish these types yet, so this is a
- * subset of its shared/canvas-plugins.ts.
+ * Mirador's canvas plugin API, version 38, as this plugin uses it, with what it takes from version 40 where there is any.
+ * Mirador doesn't publish these types yet, so this is a subset of its shared/canvas-plugins.ts.
  */
 
 /**
@@ -66,6 +66,8 @@ export interface CanvasPluginContext<Data = unknown> {
    * choices are the profiles, that profile's name. Null for none, or for a profile since deleted.
    */
   profileSetting(id: string): string | null;
+  /** The tokens and cost of a conversation this plugin started from this one, so far. Throws for any other. */
+  usageOf(conversationId: string): ConversationUsage;
 }
 
 export interface CanvasPluginStorage {
@@ -105,6 +107,11 @@ export interface CanvasToolContext<Data = unknown> extends CanvasPluginContext<D
     /** "own": run in a git worktree of its own rather than sharing this conversation's working directory. */
     worktree?: "own" | { from: string };
   }): Promise<StartedConversation>;
+  /**
+   * Stops the turn of a conversation this plugin started from this one; its `replied` then hears it end as "stopped".
+   * Does nothing for one whose work already ended. Throws for a conversation this plugin didn't start from this one.
+   */
+  stopConversation(conversationId: string): Promise<void>;
 }
 
 export interface StartedConversation {
@@ -121,11 +128,27 @@ export interface RanOn {
   effort: string | null;
 }
 
-/** The agent's last message in the turn, null when it said nothing in words; `ended` says how the turn ended. */
+/**
+ * The agent's last message in the turn, null when it said nothing in words; `ended` says how the turn ended. `problem`,
+ * which plugin API 40 brought, is why a failed turn failed, where Mirador knows.
+ */
 export interface ConversationReply {
   text: string | null;
   ended: "finished" | "stopped" | "failed";
   ranOn?: RanOn;
+  problem?: string;
+}
+
+/** The tokens a conversation's turns took, summed, and its cost where its agent reports one. */
+export interface ConversationUsage {
+  inputTokens: number;
+  outputTokens: number;
+  cachedReadTokens: number;
+  cachedWriteTokens: number;
+  /** What the agent last reported the whole conversation cost, such as Claude Code does; null when it reports none. */
+  cost: { amount: number; currency: string } | null;
+  /** The turns that reported tokens. */
+  turns: number;
 }
 
 /** A tool the agent calls on the canvas server, next to show, ask and the rest. */

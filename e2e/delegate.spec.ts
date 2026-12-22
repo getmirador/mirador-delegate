@@ -43,7 +43,7 @@ const LEAD_REMINDER =
 const segment = (group: Locator, label: string) => group.locator("label", { hasText: label });
 
 const escaped = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-const ENDED_WHEN = "at \\d\\d:\\d\\d \\(took \\d+(?:s|m(?: \\d+s)?|h(?: \\d+m)?)\\)";
+const ENDED_WHEN = "at \\d\\d:\\d\\d \\(took \\d+(?:s|m(?: \\d+s)?|h(?: \\d+m)?)(?:, (?:\\$[\\d.]+|[\\d.]+[KMB]? tokens))?\\)";
 /** The heading of a role's reply: the role, the task's label, the conversation, what it ran on, and when it ended. */
 const roleReply = (role: string, label: string, ranOn: string) => new RegExp(`${role} "${escaped(label)}" \\(conversation [0-9a-f-]+, on ${escaped(ranOn)}\\) finished ${ENDED_WHEN}\\.`);
 const startedIdOf = (result: string) => result.match(/^Started (?:[a-z]+ )?conversation ([0-9a-f-]+) on/m)![1]!;
@@ -104,6 +104,19 @@ test("delegate supports ad-hoc tasks, configured Scout, Implementer, Reviewer an
     expect(await readReply(delegatedId, {})).toBe("No reply is kept for this conversation.");
   });
 
+  await test.step("delegate_stop stops a task at work, and a failed task's notice says why", async () => {
+    const stop = (conversation: string) => helpers().callCanvasTool(host, conversationId, "use_tool", { tool: "delegate_stop", input: { conversation } });
+    const hanging = startedIdOf(await delegate(conversationId, { profile: workerName, title: "long review", task: "STOPPED REPLY Half of it." }));
+    expect(await stop(hanging)).toBe(`Stopping conversation ${hanging}. Its end notice arrives as your next message.`);
+    await expect.poll(agentSaw).toMatch(new RegExp(`The task "long review" delegated to ${workerName}.*? \\(conversation ${hanging}\\) stopped ${ENDED_WHEN}\\.`));
+    expect(await stop(delegatedId)).toContain("had already ended");
+    expect(await stop("no-such-task")).toContain("No task delegated from this conversation is at work");
+
+    const failing = startedIdOf(await delegate(conversationId, { profile: workerName, title: "doomed", task: "FAIL The model server is down." }));
+    await expect.poll(agentSaw).toMatch(new RegExp(`\\(conversation ${failing}\\) failed ${ENDED_WHEN}\\. The problem: .*The model server is down\\.`));
+    await expect(page.locator(".chat-header:visible .badge")).toHaveText("idle");
+  });
+
   await test.step("invalid profile and nested delegation return clear errors", async () => {
     const error = await delegate(conversationId, { profile: "nope", task });
     expect(error).toMatch(/^There is no profile named nope; the profiles are .*\.$/);
@@ -140,7 +153,7 @@ test("delegate supports ad-hoc tasks, configured Scout, Implementer, Reviewer an
     await segment(delegation, "Agent decides").click();
     await expect(whatHappens).toContainText("Give a role a profile and the agent decides on its own");
     await expect(scout, "a role with no profile folds").toHaveClass(/folded/);
-    await expect(row.locator(".plugin-summary")).toHaveText("Delegation: Agent decides · None configured");
+    await expect(row.locator(".plugin-summary")).toHaveText("Delegation: Agent decides · Time limit: None · None configured");
 
     await expect(scout.getByLabel("Profile Scout · Model")).toHaveCount(0);
     await scout.getByLabel("Profile Scout · Profile").selectOption({ label: workerName });
@@ -163,7 +176,7 @@ test("delegate supports ad-hoc tasks, configured Scout, Implementer, Reviewer an
     await expect(whatHappens).toContainText(`Reviewer (${delegatorName} · opus · low effort) looks at a change of more than a few lines`);
     await dialog.getByRole("button", { name: "Save" }).click();
     await expect(dialog.locator(".saved")).toHaveText("Saved");
-    await expect(row.locator(".plugin-summary")).toHaveText("Delegation: Agent decides · Scout, Implementer, Reviewer, and Advisor");
+    await expect(row.locator(".plugin-summary")).toHaveText("Delegation: Agent decides · Time limit: None · Scout, Implementer, Reviewer, and Advisor");
     await dialog.getByRole("button", { name: "Close" }).click();
     await expect.poll(() => helpers().canvasToolNames(host, conversationId)).toEqual(expect.arrayContaining(["delegate", "delegate_reply"]));
   });
@@ -241,10 +254,10 @@ test("delegate supports ad-hoc tasks, configured Scout, Implementer, Reviewer an
     await expect(whatHappens, "What happens follows the unsaved Takes").toContainText(`Implementer (${workerName}) gets every change of more than 5 lines. The agent makes changes of up to 5 lines itself.`);
     await dialog.getByRole("button", { name: "Save" }).click();
     await expect(dialog.locator(".saved")).toHaveText("Saved");
-    await expect(row.locator(".plugin-summary")).toHaveText("Delegation: Fixed rules · Scout, Implementer, Reviewer, and Advisor");
+    await expect(row.locator(".plugin-summary")).toHaveText("Delegation: Fixed rules · Time limit: None · Scout, Implementer, Reviewer, and Advisor");
     await dialog.getByRole("button", { name: "Close" }).click();
     const summary = (await helpers().conversationSettings(page)).locator('.conversation-plugin-row[data-plugin="delegate"] .conversation-plugin-summary');
-    await expect(summary).toHaveText("Delegation: Fixed rules · Scout, Implementer, Reviewer, and Advisor");
+    await expect(summary).toHaveText("Delegation: Fixed rules · Time limit: None · Scout, Implementer, Reviewer, and Advisor");
     await page.keyboard.press("Escape");
 
     await sendAndWait(page, "SAY Leading now.");

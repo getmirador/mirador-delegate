@@ -92,6 +92,18 @@
     },
     { "id": "advisor-profile", "group": "advisor", "label": "Profile", "choices": "all-profiles", "default": "" },
     { "id": "advisor-model", "group": "advisor", "label": "Model", "choices": { "modelsOf": "advisor-profile" }, "default": "" },
-    { "id": "advisor-effort", "group": "advisor", "label": "Effort", "choices": { "effortsOf": "advisor-profile", "modelOf": "advisor-model" }, "default": "" }
+    { "id": "advisor-effort", "group": "advisor", "label": "Effort", "choices": { "effortsOf": "advisor-profile", "modelOf": "advisor-model" }, "default": "" },
+    {
+      "id": "time-limit",
+      "label": "Time limit",
+      "choices": [
+        { "value": "none", "label": "None" },
+        { "value": "15", "label": "15 minutes" },
+        { "value": "30", "label": "30 minutes" },
+        { "value": "60", "label": "1 hour" },
+        { "value": "120", "label": "2 hours" }
+      ],
+      "default": "none"
+    }
   ]
 }

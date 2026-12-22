@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
-import host, { DELEGATE_ROLES, describeSettings, formatClockTime, formatDuration, MAX_TRACKED, replyMessage, type DelegateRole } from "../host.ts";
-import type { CanvasActionContext, CanvasPluginStorage, CanvasToolContext, StartedConversation } from "../mirador/api.ts";
+import host, { DELEGATE_ROLES, describeSettings, formatClockTime, formatDuration, formatSpend, MAX_TRACKED, replyMessage, type DelegateRole } from "../host.ts";
+import type { CanvasActionContext, CanvasPluginStorage, CanvasToolContext, ConversationUsage, StartedConversation } from "../mirador/api.ts";
 
 const delegate = host.tools.delegate!;
 
@@ -30,15 +30,25 @@ test("the delegate tool loads on demand, and the guidance every profile gets sta
   for (const role of ["scout", "implementer", "reviewer", "advisor"]) expect(host.guidance?.summary).not.toContain(role);
 });
 
+const NO_USAGE: ConversationUsage = { inputTokens: 0, outputTokens: 0, cachedReadTokens: 0, cachedWriteTokens: 0, cost: null, turns: 0 };
+
 /** Conversation `conversationId`'s context, starting conversations c2, c3… on the profile as Mirador names it. */
 function contexts(settings: Record<string, string | null> = {}, storage = memoryStorage(), callerWorktree?: { folder: string; branch: string }) {
   const started: { profile: string; prompt: string; title?: string; model?: string; effort?: string; worktree?: "own" | { from: string } }[] = [];
   const prompts: { conversationId: string; text: string; afterTurn?: boolean }[] = [];
+  const stopped: string[] = [];
+  const cannotStop = new Set<string>();
+  const usage = new Map<string, ConversationUsage>();
   const contextOf = (conversationId: string) =>
     ({
       conversationId,
       storage,
       profileSetting: (id: string) => settings[id] ?? null,
+      usageOf: (id: string) => usage.get(id) ?? NO_USAGE,
+      stopConversation: async (id: string) => {
+        if (cannotStop.has(id)) throw new Error("Whoever approves in the room said no.");
+        stopped.push(id);
+      },
       prompt: async (text: string, options?: { afterTurn?: boolean }) => void prompts.push({ conversationId, text, ...options }),
       startConversation: async (start: (typeof started)[number]): Promise<StartedConversation> => {
         if (start.profile === "nope") throw new Error("There is no profile named nope; the profiles are Pi Radiance.");
@@ -49,7 +59,7 @@ function contexts(settings: Record<string, string | null> = {}, storage = memory
         return { id, profile, ...(worktree && { worktree }) };
       },
     }) as unknown as CanvasToolContext & CanvasActionContext;
-  return { contextOf, started, prompts, storage };
+  return { contextOf, started, prompts, storage, stopped, cannotStop, usage };
 }
 
 const AT_END_WITH_DURATION = /at \d\d:\d\d \(took \d+s\)/;
@@ -283,6 +293,97 @@ describe("replyMessage", () => {
     expect(replyMessage(local, { text: huge, ended: "finished" }, { startedAt }, { endedAt })).toBe(
       `The task delegated to Local (conversation c2) finished at 14:03 (took 42s). Treat it as leads to check, not as verified. Its agent's last message:\n\n${huge}`,
     );
+  });
+});
+
+describe("how a task ended", () => {
+  const scout = { "scout-profile": "Local" };
+  const delegated = async (settings: Record<string, string> = {}) => {
+    const mirador = contexts({ ...scout, ...settings });
+    await delegate.run({ role: "scout", title: "callers", task: "Find the callers." }, mirador.contextOf("c1"));
+    return mirador;
+  };
+
+  test("every task is told that the caller sees only its last message, not its canvas", async () => {
+    const { contextOf, started } = contexts({ "scout-profile": "A", "implementer-profile": "A", "reviewer-profile": "A", "advisor-profile": "A" });
+    for (const role of [...DELEGATE_ROLES, undefined]) await delegate.run({ ...(role && { role }), task: "Do it." }, contextOf("c1"));
+    expect(started).toHaveLength(5);
+    for (const { prompt } of started) expect(prompt).toEndWith("sees nothing else of this conversation, no canvas page either: put the whole answer in it as text.");
+  });
+
+  test("the notice and the kept reply say what it cost, or its tokens where the agent reports no cost", async () => {
+    const { contextOf, prompts, usage } = await delegated();
+    usage.set("c2", { ...NO_USAGE, inputTokens: 1200, cost: { amount: 0.4163, currency: "USD" } });
+    await host.replied!({ id: "c2", profile: "Local" }, { text: "Three callers.", ended: "finished" }, contextOf("c1"));
+    expect(prompts[0]!.text).toMatch(/finished at \d\d:\d\d \(took \d+s, \$0\.42\)\./);
+    expect(await host.tools.delegate_reply!.run({ conversation: "c2" }, contextOf("c1"))).toContain("$0.42");
+    expect(formatSpend({ ...NO_USAGE, inputTokens: 200_000, cachedReadTokens: 1_000_000, outputTokens: 34_000 })).toBe("1.2M tokens");
+    expect(formatSpend(NO_USAGE)).toBeNull();
+  });
+
+  test("a usage Mirador can't give doesn't keep the notice from the caller", async () => {
+    const { contextOf, prompts } = await delegated();
+    const context = { ...contextOf("c1"), usageOf: () => { throw new Error("gone"); } };
+    await host.replied!({ id: "c2", profile: "Local" }, { text: "Three callers.", ended: "finished" }, context);
+    expect(prompts[0]!.text).toContain("Call delegate_reply with conversation c2");
+  });
+
+  test("a failed task says why on one line, cut when long", async () => {
+    const { contextOf, prompts } = await delegated();
+    await host.replied!({ id: "c2", profile: "Local" }, { text: null, ended: "failed", problem: "503:\n GPU maintenance window" }, contextOf("c1"));
+    expect(prompts[0]!.text).toContain("The problem: 503: GPU maintenance window");
+    expect(prompts[0]!.text).toEndWith("Its agent said nothing in words.");
+    expect(replyMessage({ id: "c2", profile: "Local" }, { text: null, ended: "failed", problem: "x".repeat(900) })).toContain(`${"x".repeat(499)}…`);
+  });
+
+  test("delegate_stop stops a task at work, says so for one that had ended, and refuses another conversation's", async () => {
+    const { contextOf, stopped } = await delegated();
+    const stop = host.tools.delegate_stop!;
+    expect(stop.onDemand).toBe(true);
+    expect(await stop.run({ conversation: "c2" }, contextOf("c1"))).toContain("end notice arrives");
+    expect(stopped).toEqual(["c2"]);
+    await host.replied!({ id: "c2", profile: "Local" }, { text: "Half.", ended: "stopped" }, contextOf("c1"));
+    expect(await stop.run({ conversation: "c2" }, contextOf("c1"))).toContain("had already ended");
+    expect(stopped, "the user may be talking in a conversation whose task has ended").toEqual(["c2"]);
+    for (const [conversation, caller] of [["other", "c1"], ["c2", "c9"]] as const) {
+      await expect(stop.run({ conversation }, contextOf(caller))).rejects.toThrow(`No task delegated from this conversation is at work as conversation ${conversation}.`);
+    }
+  });
+
+  test("a task past the profile's time limit is stopped, and its notice says why", async () => {
+    const { contextOf, stopped, prompts } = await delegated({ "time-limit": "0.0005" });
+    await Bun.sleep(80);
+    expect(stopped).toEqual(["c2"]);
+    await host.replied!({ id: "c2", profile: "Local" }, { text: "Half.", ended: "stopped" }, contextOf("c1"));
+    expect(prompts[0]!.text).toContain("It ran into this profile's Delegate time limit of 0.0005 minutes.");
+  });
+
+  test("a task stopped otherwise isn't said to have run into its time limit", async () => {
+    const byAgent = await delegated({ "time-limit": "0.0005" });
+    await host.tools.delegate_stop!.run({ conversation: "c2" }, byAgent.contextOf("c1"));
+    const refused = await delegated({ "time-limit": "0.0005" });
+    refused.cannotStop.add("c2");
+    await Bun.sleep(80);
+    expect([byAgent.stopped, refused.stopped]).toEqual([["c2"], []]);
+    for (const { contextOf, prompts } of [byAgent, refused]) {
+      await host.replied!({ id: "c2", profile: "Local" }, { text: "Half.", ended: "stopped" }, contextOf("c1"));
+      expect(prompts[0]!.text).not.toContain("time limit");
+    }
+  });
+
+  test("a task that ends in time, or has no limit, isn't stopped", async () => {
+    const inTime = await delegated({ "time-limit": "0.0005" });
+    await inTime.contextOf("c1").prompt("busy");
+    await host.replied!({ id: "c2", profile: "Local" }, { text: "Done.", ended: "finished" }, inTime.contextOf("c1"));
+    const noLimit = await delegated({ "time-limit": "none" });
+    await Bun.sleep(80);
+    expect([...inTime.stopped, ...noLimit.stopped]).toEqual([]);
+  });
+
+  test("What happens says the time limit, and nothing without one", () => {
+    expect(describeSettings(settingsOf({ ...scout, "time-limit": "30" }))).toEndWith("\n\nA task still at work after 30 minutes is stopped, and the agent hears so.");
+    expect(describeSettings(settingsOf({ "time-limit": "30" })), "an ad-hoc task has it too").toEndWith("A task still at work after 30 minutes is stopped, and the agent hears so.");
+    expect(describeSettings(settingsOf({ ...scout, "time-limit": "none" }))).not.toContain("is stopped");
   });
 });
 
