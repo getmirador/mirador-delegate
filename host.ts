@@ -157,9 +157,19 @@ export function formatDuration(ms: number) {
 
 const characterCount = (length: number) => `${length.toLocaleString("en-US")} ${length === 1 ? "character" : "characters"}`;
 
+/** An agent may report its cost in a unit that is no currency, such as credits, which only ISO codes format as. */
+function formatCost({ amount, currency }: NonNullable<ConversationUsage["cost"]>): string {
+  const digits = { minimumFractionDigits: 2, maximumFractionDigits: amount < 0.01 ? 4 : 2 };
+  try {
+    return amount.toLocaleString("en-US", { style: "currency", currency, ...digits });
+  } catch {
+    return `${amount.toLocaleString("en-US", digits)} ${currency}`;
+  }
+}
+
 /** What it cost, as its agent reports it, e.g. "$0.42"; for an agent that reports no cost, its tokens, e.g. "1.2M tokens". */
 export function formatSpend({ cost, inputTokens, outputTokens, cachedReadTokens, cachedWriteTokens }: ConversationUsage): string | null {
-  if (cost) return cost.amount.toLocaleString("en-US", { style: "currency", currency: cost.currency });
+  if (cost && cost.amount > 0) return formatCost(cost);
   const tokens = inputTokens + outputTokens + cachedReadTokens + cachedWriteTokens;
   return tokens > 0 ? `${tokens.toLocaleString("en-US", { notation: "compact", maximumFractionDigits: 1 })} tokens` : null;
 }

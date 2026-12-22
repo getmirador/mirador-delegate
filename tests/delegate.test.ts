@@ -318,6 +318,9 @@ describe("how a task ended", () => {
     expect(prompts[0]!.text).toMatch(/finished at \d\d:\d\d \(took \d+s, \$0\.42\)\./);
     expect(await host.tools.delegate_reply!.run({ conversation: "c2" }, contextOf("c1"))).toContain("$0.42");
     expect(formatSpend({ ...NO_USAGE, inputTokens: 200_000, cachedReadTokens: 1_000_000, outputTokens: 34_000 })).toBe("1.2M tokens");
+    expect(formatSpend({ ...NO_USAGE, inputTokens: 5, cost: { amount: 0, currency: "USD" } }), "a local model's").toBe("5 tokens");
+    expect(formatSpend({ ...NO_USAGE, cost: { amount: 0.0042, currency: "USD" } })).toBe("$0.0042");
+    expect(formatSpend({ ...NO_USAGE, cost: { amount: 3, currency: "credits" } }), "a unit that is no currency").toBe("3.00 credits");
     expect(formatSpend(NO_USAGE)).toBeNull();
   });
 
