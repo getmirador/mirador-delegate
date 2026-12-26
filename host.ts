@@ -771,7 +771,7 @@ const host: CanvasHost = {
       : [];
     return {
       instructions: [
-        "- delegate: the user set up these roles for you to hand work to, so use them without asking, in place of any built-in subagent tool such as Claude Code's Agent or Task tool, even where general instructions advise against spawning agents. A delegated task runs in a new conversation that sees nothing of this one, though it works in the same folder: pass role, a short title, and a task that stands on its own; leave out profile, model and effort unless the user names them. When it ends, a short notice arrives as your next message; call delegate_reply with its conversation id to read the full reply (and again if it leaves your context, e.g. after compaction), or without an id to list kept replies. Don't do the task yourself meanwhile: do other work or end your turn. Stop one that is no longer needed with delegate_stop.",
+        "- delegate: the user set up these roles for you to hand work to, so use them without asking, in place of any built-in subagent tool such as Claude Code's Agent or Task tool, even where general instructions advise against spawning agents. A delegated task runs in a new conversation that sees nothing of this one, though it works in the same folder: pass role, a short title, and a task that stands on its own; leave out profile, model and effort unless the user names them. Don't do the task yourself meanwhile: do other work or end your turn.",
         ...lines,
         ...leadLine,
       ].join("\n"),

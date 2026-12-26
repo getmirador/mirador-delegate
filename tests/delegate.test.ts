@@ -394,12 +394,13 @@ describe("delegate_reply", () => {
   const delegateReply = host.tools.delegate_reply!;
   const readReply = (input: { conversation?: string }, context: CanvasToolContext) => Promise.resolve().then(() => delegateReply.run(input, context));
 
-  test("loads on demand for ad-hoc chats, goes straight into directTools with roles, and combined guidance has no contradictory use_tool wording", () => {
+  test("loads on demand for ad-hoc chats, goes straight into directTools with roles, and combined guidance says once how to read a reply and stop a task, without contradictory use_tool wording", () => {
     expect(delegateReply.onDemand).toBe(true);
     const withRoles = host.guidanceFor!(settingsOf({ "scout-profile": "Local" }))!;
     expect(withRoles.directTools).toEqual(["delegate", "delegate_reply"]);
     const combined = [withRoles.instructions, host.guidance?.instructions].join("\n");
-    expect(combined).toContain("call delegate_reply with its conversation id to read the full reply");
+    expect(combined.split("call delegate_reply with its conversation id to read the full reply")).toHaveLength(2);
+    expect(combined.split("with delegate_stop")).toHaveLength(2);
     expect(combined).not.toContain("through use_tool");
   });
 
