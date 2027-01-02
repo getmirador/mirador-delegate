@@ -185,6 +185,18 @@ export interface CanvasPluginNote {
   heard(): void;
 }
 
+export interface PluginBackgroundContext {
+  /** What the plugin keeps across conversations and restarts; values are JSON. */
+  storage: CanvasPluginStorage;
+  /**
+   * Stops a conversation this plugin started from any caller, without needing a tool call's context (e.g. to enforce
+   * a persisted time limit after a host restart). Absent on Mirador versions before API 46.
+   */
+  stopStarted?(conversationId: string): Promise<void>;
+  /** Aborts when the plugin is replaced or removed while Mirador runs. Absent on Mirador versions before API 45. */
+  stopped?: AbortSignal;
+}
+
 /**
  * What a plugin's canvas host module exports. Mirador calls it in its own process; every call is guarded, and what a
  * call throws goes to whoever caused it, the agent or the view, as its message.
@@ -233,4 +245,6 @@ export interface CanvasHost<Data = unknown> {
    * whether a secret is set, never its value. Plugin API 38 brought it.
    */
   describeSettings?(setting: (id: string) => string | null): string | null | Promise<string | null>;
+  /** Runs once when Mirador starts or reloads the plugin; re-arms persisted time limits across restarts. */
+  background?(context: PluginBackgroundContext): void | Promise<void>;
 }

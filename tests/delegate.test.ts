@@ -383,6 +383,59 @@ describe("how a task ended", () => {
     expect([...inTime.stopped, ...noLimit.stopped]).toEqual([]);
   });
 
+  test("a task whose time limit survives a restart is re-armed by background() and stopped with the reason", async () => {
+    const storage = memoryStorage();
+    storage.set("delegated", {
+      c2: { label: "Long task", startedAt: Date.now() - 1_000, timeLimitMinutes: 0.0005, deadlineAt: Date.now() + 30 },
+    });
+    const stopped: string[] = [];
+    const controller = new AbortController();
+    host.background!({
+      storage,
+      stopped: controller.signal,
+      stopStarted: async (id) => void stopped.push(id),
+    });
+    expect(stopped).toEqual([]);
+    await Bun.sleep(80);
+    expect(stopped).toEqual(["c2"]);
+    expect((storage.get("delegated") as Record<string, { stoppedAtMinutes?: number }>).c2?.stoppedAtMinutes).toBe(0.0005);
+  });
+
+  test("an overdue task whose deadline passed while Mirador was down stops promptly when background() starts", async () => {
+    const storage = memoryStorage();
+    storage.set("delegated", {
+      c3: { label: "Overdue task", startedAt: Date.now() - 60_000, timeLimitMinutes: 1, deadlineAt: Date.now() - 10_000 },
+    });
+    const stopped: string[] = [];
+    host.background!({
+      storage,
+      stopped: new AbortController().signal,
+      stopStarted: async (id) => void stopped.push(id),
+    });
+    await Bun.sleep(30);
+    expect(stopped).toEqual(["c3"]);
+    expect((storage.get("delegated") as Record<string, { stoppedAtMinutes?: number }>).c3?.stoppedAtMinutes).toBe(1);
+  });
+
+  test("background() clears armed timers when stopped aborts and ignores hosts without stopStarted", async () => {
+    const storage = memoryStorage();
+    storage.set("delegated", {
+      c4: { label: "Aborted timer", startedAt: Date.now(), timeLimitMinutes: 0.0005, deadlineAt: Date.now() + 30 },
+    });
+    const stopped: string[] = [];
+    const controller = new AbortController();
+    host.background!({
+      storage,
+      stopped: controller.signal,
+      stopStarted: async (id) => void stopped.push(id),
+    });
+    controller.abort();
+    await Bun.sleep(60);
+    expect(stopped).toEqual([]);
+
+    expect(() => host.background!({ storage })).not.toThrow();
+  });
+
   test("What happens says the time limit, and nothing without one", () => {
     expect(describeSettings(settingsOf({ ...scout, "time-limit": "30" }))).toEndWith("\n\nA task still at work after 30 minutes is stopped, and the agent hears so.");
     expect(describeSettings(settingsOf({ "time-limit": "30" })), "an ad-hoc task has it too").toEndWith("A task still at work after 30 minutes is stopped, and the agent hears so.");

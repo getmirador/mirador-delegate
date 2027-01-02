@@ -1,4 +1,4 @@
-import type { CanvasHost, CanvasPluginStorage, CanvasToolContext, ConversationReply, ConversationUsage, ProfileGuidance, RanOn, StartedConversation } from "./mirador/api.ts";
+import type { CanvasHost, CanvasPluginStorage, ConversationReply, ConversationUsage, ProfileGuidance, RanOn, StartedConversation } from "./mirador/api.ts";
 
 /** In the order a piece of work goes through them: read, change, review; and a second opinion when stuck. */
 export const DELEGATE_ROLES = ["scout", "implementer", "reviewer", "advisor"] as const;
@@ -113,6 +113,10 @@ interface Delegated {
   label?: string;
   ownWorktree?: true;
   startedAt?: number;
+  /** The profile's time limit when the task started, in minutes, so a restart can re-arm it. */
+  timeLimitMinutes?: number;
+  /** When the task's time limit expires (ms since epoch). */
+  deadlineAt?: number;
   /** The time limit it was stopped at, in minutes. */
   stoppedAtMinutes?: number;
 }
@@ -219,7 +223,7 @@ function readDelegated(storage: CanvasPluginStorage): Record<string, Delegated> 
   return Object.fromEntries(
     Object.entries(raw).flatMap(([id, value]) => {
       if (!value || typeof value !== "object") return [];
-      const { role, label, ownWorktree, startedAt, stoppedAtMinutes } = value as Record<string, unknown>;
+      const { role, label, ownWorktree, startedAt, timeLimitMinutes, deadlineAt, stoppedAtMinutes } = value as Record<string, unknown>;
       return [
         [
           id,
@@ -228,6 +232,8 @@ function readDelegated(storage: CanvasPluginStorage): Record<string, Delegated> 
             ...(typeof label === "string" && { label }),
             ...(ownWorktree === true && { ownWorktree: true as const }),
             ...(typeof startedAt === "number" && Number.isFinite(startedAt) && startedAt > 0 && { startedAt }),
+            ...(typeof timeLimitMinutes === "number" && Number.isFinite(timeLimitMinutes) && timeLimitMinutes > 0 && { timeLimitMinutes }),
+            ...(typeof deadlineAt === "number" && Number.isFinite(deadlineAt) && deadlineAt > 0 && { deadlineAt }),
             ...(typeof stoppedAtMinutes === "number" && { stoppedAtMinutes }),
           },
         ],
@@ -429,26 +435,31 @@ function dropTimeLimit(conversationId: string) {
   timeLimits.delete(conversationId);
 }
 
-/** Stops a delegated conversation still at work after the profile's time limit, which a restart of Mirador drops. */
-function armTimeLimit(context: CanvasToolContext, conversationId: string) {
-  const minutes = timeLimitOf(context.profileSetting);
-  if (minutes === null) return;
+interface TimeLimitStopper {
+  storage?: CanvasPluginStorage;
+  stopConversation(conversationId: string): Promise<void>;
+}
+
+/** Stops a delegated conversation still at work once its deadline passes, including after a Mirador restart. */
+function scheduleTimeLimit(stopper: TimeLimitStopper, conversationId: string, minutes: number, deadlineAt: number) {
+  dropTimeLimit(conversationId);
+  const delayMs = Math.max(0, deadlineAt - Date.now());
   const timer = setTimeout(() => {
     timeLimits.delete(conversationId);
-    stopAtTimeLimit(context, conversationId, minutes).catch((error: unknown) => console.error(`Delegate couldn't stop ${conversationId} at its time limit:`, error));
-  }, minutes * 60_000);
+    stopAtTimeLimit(stopper, conversationId, minutes).catch((error: unknown) => console.error(`Delegate couldn't stop ${conversationId} at its time limit:`, error));
+  }, delayMs);
   timeLimits.set(conversationId, timer);
 }
 
 /** Its end notice can come before the stop returns, so the reason is kept first, and taken back when it can't be stopped. */
-async function stopAtTimeLimit(context: CanvasToolContext, conversationId: string, minutes: number) {
-  const delegated = context.storage && readDelegated(context.storage)[conversationId];
-  if (context.storage && !delegated) return;
-  if (delegated) rememberDelegated(context.storage, conversationId, { ...delegated, stoppedAtMinutes: minutes });
+async function stopAtTimeLimit(stopper: TimeLimitStopper, conversationId: string, minutes: number) {
+  const delegated = stopper.storage && readDelegated(stopper.storage)[conversationId];
+  if (stopper.storage && !delegated) return;
+  if (delegated) rememberDelegated(stopper.storage, conversationId, { ...delegated, stoppedAtMinutes: minutes });
   try {
-    await context.stopConversation(conversationId);
+    await stopper.stopConversation(conversationId);
   } catch (error) {
-    if (delegated && context.storage && readDelegated(context.storage)[conversationId]) rememberDelegated(context.storage, conversationId, delegated);
+    if (delegated && stopper.storage && readDelegated(stopper.storage)[conversationId]) rememberDelegated(stopper.storage, conversationId, delegated);
     throw error;
   }
 }
@@ -680,14 +691,18 @@ const host: CanvasHost = {
           ...(effort && { effort }),
           ...(worktree && { worktree }),
         });
+        const startedAt = Date.now();
+        const timeLimitMinutes = timeLimitOf(context.profileSetting);
+        const deadlineAt = timeLimitMinutes !== null ? startedAt + timeLimitMinutes * 60_000 : undefined;
         const delegated: Delegated = {
           ...(role && { role }),
           label: labelOf(role, givenTitle, task),
           ...(worktree === "own" && { ownWorktree: true as const }),
-          startedAt: Date.now(),
+          startedAt,
+          ...(timeLimitMinutes !== null && { timeLimitMinutes, deadlineAt }),
         };
         rememberDelegated(context.storage, started.id, delegated);
-        armTimeLimit(context, started.id);
+        if (timeLimitMinutes !== null && deadlineAt !== undefined) scheduleTimeLimit(context, started.id, timeLimitMinutes, deadlineAt);
         const what = role ? `${role} conversation` : "conversation";
         const where = worktreeOf(started, delegated);
         const inWorktree = where ? ` in worktree ${where.folder} on branch ${where.branch}` : "";
@@ -781,6 +796,19 @@ const host: CanvasHost = {
     };
   },
   describeSettings,
+  background(context) {
+    const clearAll = () => {
+      for (const timer of timeLimits.values()) clearTimeout(timer);
+      timeLimits.clear();
+    };
+    context.stopped?.addEventListener("abort", clearAll, { once: true });
+    if (!context.storage || typeof context.stopStarted !== "function") return;
+    const stopConversation = (conversationId: string) => context.stopStarted!(conversationId);
+    for (const [conversationId, delegated] of Object.entries(readDelegated(context.storage))) {
+      if (delegated.timeLimitMinutes === undefined || delegated.deadlineAt === undefined) continue;
+      scheduleTimeLimit({ storage: context.storage, stopConversation }, conversationId, delegated.timeLimitMinutes, delegated.deadlineAt);
+    }
+  },
 };
 
 export default host;
